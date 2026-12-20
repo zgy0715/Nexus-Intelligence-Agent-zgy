@@ -4,13 +4,15 @@
  * 支持停止生成 / 重新生成 / 多轮上下文。历史记录走 TanStack Query。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { MessageSquare, RotateCcw, Send, Square, Trash2, Zap } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import { toast } from "sonner";
 import { api } from "@/api/client";
 import type { ChatMessage, Source } from "@/types";
+import { mergeChatMessages, useChatSession, type RetrievalDebug, type SessionMessage } from "@/features/query/useChatSession";
+import { Dialog } from "@/components/Dialog";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { Skeleton } from "@/components/ui/Skeleton";
@@ -21,18 +23,6 @@ const EXAMPLE_QUESTIONS = [
   "总结一下最近爬取的内容要点",
   "有哪些和 AI 相关的信息？",
 ];
-
-/** 消息稳定 id：优先 crypto.randomUUID，不可用（非安全上下文等）时兜底时间戳+随机数。 */
-function newMessageId(): string {
-  try {
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-      return crypto.randomUUID();
-    }
-  } catch {
-    /* ignore */
-  }
-  return `${Date.now()}-${Math.random()}`;
-}
 
 function SourceList({ sources }: { sources: Source[] }) {
   if (!sources || sources.length === 0) return null;
@@ -65,13 +55,6 @@ function ModelChain({ models }: { models: { answer?: string } | null }) {
       {models.answer}
     </span>
   );
-}
-
-/** 一次检索的调试信息（sources 事件 debug 字段） */
-export interface RetrievalDebug {
-  debug: Record<string, unknown>;
-  relevance: number;
-  count: number;
 }
 
 /** 检索链路可视化：查询改写 → 向量召回 → BM25 召回 → RRF 融合 → 重排 → 来源。
@@ -121,7 +104,7 @@ function MessageBlock({
   retrieval,
   onRegenerate,
 }: {
-  msg: ChatMessage;
+  msg: SessionMessage;
   streaming?: boolean;
   models?: { answer?: string } | null;
   /** 检索链路调试数据：仅最后一条 assistant 消息展示（内存态，刷新后消失） */
@@ -141,9 +124,12 @@ function MessageBlock({
   return (
     <div className="group">
       <div className="markdown text-sm leading-relaxed">
-        <ReactMarkdown>{msg.content || "…"}</ReactMarkdown>
+        {msg.content ? <ReactMarkdown>{msg.content}</ReactMarkdown> : streaming ? "检索与生成中…" : null}
         {streaming && <span className="mr-0.5 inline-block h-4 w-2 animate-pulse bg-brand/70 align-middle" />}
       </div>
+      {msg.error && <p role="alert" className="mt-2 text-sm text-destructive">{msg.error}</p>}
+      {msg.notice && <p role="status" className="mt-2 text-xs text-amber-600">{msg.notice}</p>}
+      {msg.mode === "chat" && <p className="mt-2 text-xs text-amber-600">未检索到知识库来源，此回答为模型的一般回答，请自行核实。</p>}
       {retrieval && <RetrievalPipeline data={retrieval} />}
       {msg.sources && msg.sources.length > 0 && <SourceList sources={msg.sources} />}
       <div className="mt-2 flex items-center gap-2">
@@ -154,7 +140,7 @@ function MessageBlock({
         {!streaming && onRegenerate && (
           <button
             onClick={onRegenerate}
-            className="flex items-center gap-1 text-[11px] text-muted-foreground opacity-0 transition hover:text-foreground group-hover:opacity-100"
+            className="flex items-center gap-1 text-[11px] text-muted-foreground opacity-100 transition hover:text-foreground focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
           >
             <RotateCcw className="h-3 w-3" /> 重新生成
           </button>
@@ -166,16 +152,12 @@ function MessageBlock({
 
 export default function QueryPage() {
   const [input, setInput] = useState("");
-  const [streaming, setStreaming] = useState(false);
-  const [pending, setPending] = useState<ChatMessage | null>(null);
-  const [pendingModels, setPendingModels] = useState<{ answer?: string } | null>(null);
-  /** 刚发出、还没出现在后端历史里的用户消息（带稳定 id）；历史 refetch 落地后清除 */
-  const [pendingUserMsg, setPendingUserMsg] = useState<ChatMessage | null>(null);
-  /** 最近一次检索的链路数据（sources 事件携带；仅内存态，用于检索链路可视化） */
-  const [lastRetrieval, setLastRetrieval] = useState<RetrievalDebug | null>(null);
+  const [clearOpen, setClearOpen] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
-  const abortRef = useRef<(() => void) | null>(null);
   const queryClient = useQueryClient();
+  const session = useChatSession(() => queryClient.invalidateQueries({ queryKey: ["chat-history"] }));
+  const { streaming } = session;
 
   const historyQuery = useQuery({
     queryKey: ["chat-history"],
@@ -189,7 +171,7 @@ export default function QueryPage() {
   const decoratedHistory: ChatMessage[] = useMemo(() => {
     let currentQuestion = "";
     return history.map((m) => {
-      const base: ChatMessage = { ...m, id: m.id ?? newMessageId() };
+      const base: ChatMessage = { ...m, id: m.id ?? `history-${m.role}-${m.created_at ?? m.timestamp}-${m.content}` };
       if (base.role === "user") {
         currentQuestion = base.content;
         return base;
@@ -198,94 +180,32 @@ export default function QueryPage() {
     });
   }, [history]);
 
-  useEffect(() => () => abortRef.current?.(), []);
-
-  // 历史数据更新（发送完成后的 refetch 落地）时，移除临时的“刚发出”用户消息
-  const historyUpdatedAt = historyQuery.dataUpdatedAt;
-  useEffect(() => {
-    setPendingUserMsg(null);
-  }, [historyUpdatedAt]);
-
+  const messages = mergeChatMessages(decoratedHistory, session.messages);
+  const lastContent = session.messages.at(-1)?.content;
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [history.length, pending?.content]);
+  }, [messages.length, lastContent]);
 
-  const doSend = useCallback(
-    (text?: string) => {
-      const question = (text ?? input).trim();
-      if (!question || streaming) return;
-      setInput("");
-      setPendingUserMsg({ id: newMessageId(), role: "user", content: question });
-      setStreaming(true);
-      setPending({ id: newMessageId(), role: "assistant", content: "", question });
-      setPendingModels(null);
-      setLastRetrieval(null);
-
-      let finished = false;
-      const finish = () => {
-        if (finished) return;
-        finished = true;
-        setPending((p) => {
-          if (p) {
-            queryClient.invalidateQueries({ queryKey: ["chat-history"] });
-          }
-          return null;
-        });
-        setStreaming(false);
-        abortRef.current = null;
-      };
-
-      const cancel = api.streamQuery(
-        question,
-        (e) => {
-          if (e.type === "sources") {
-            setPending((p) => (p ? { ...p, sources: e.sources } : p));
-            setPendingModels(e.models ?? null);
-            setLastRetrieval({ debug: e.debug ?? {}, relevance: e.relevance, count: e.sources.length });
-          } else if (e.type === "delta") {
-            setPending((p) => (p ? { ...p, content: p.content + e.text } : p));
-          } else if (e.type === "done") {
-            finish();
-          } else if (e.type === "error") {
-            setPending((p) =>
-              p ? { ...p, content: p.content || `（出错：${e.message}）` } : p,
-            );
-            finish();
-          }
-        },
-      );
-      abortRef.current = cancel;
-    },
-    [input, streaming, queryClient],
-  );
-
-  const finishStream = () => {
-    setPending((p) => {
-      if (p && p.content.trim()) {
-        queryClient.invalidateQueries({ queryKey: ["chat-history"] });
-      }
-      return null;
-    });
-    setStreaming(false);
-    abortRef.current = null;
-  };
-
-  const handleStop = () => {
-    abortRef.current?.();
-    finishStream();
+  const doSend = (text?: string) => {
+    if (session.send(text ?? input)) setInput("");
   };
 
   const handleClear = async () => {
+    setClearing(true);
     try {
       await api.clearChatHistory();
+      session.clear();
+      setClearOpen(false);
       queryClient.invalidateQueries({ queryKey: ["chat-history"] });
       toast.success("聊天记录已清空");
     } catch {
-      toast.error("清空失败");
+      toast.error("清空失败，聊天记录已保留");
+    } finally {
+      setClearing(false);
     }
   };
 
-  const showExamples = history.length === 0 && !pending;
+  const showExamples = messages.length === 0;
 
   return (
     <div className="flex h-full flex-col">
@@ -297,14 +217,18 @@ export default function QueryPage() {
           <span className="hidden text-xs text-muted-foreground sm:inline">
             混合检索 · 多轮上下文 · 流式输出
           </span>
-          {history.length > 0 && (
-            <Button variant="ghost" size="sm" className="ml-auto" onClick={handleClear}>
+          {messages.length > 0 && (
+            <Button variant="ghost" size="sm" className="ml-auto" onClick={() => setClearOpen(true)} disabled={streaming}>
               <Trash2 size={14} /> 清空
             </Button>
           )}
         </div>
       </div>
 
+      {historyQuery.isError && <div role="alert" className="mx-auto w-full max-w-3xl px-4 pt-3 text-sm text-destructive">
+        聊天历史加载失败，当前会话仍可继续。
+        <button className="ml-2 underline" onClick={() => historyQuery.refetch()}>重试</button>
+      </div>}
       {/* 会话列 */}
       <div className="flex-1 overflow-y-auto">
         <div className="mx-auto max-w-3xl space-y-6 px-4 py-6">
@@ -337,32 +261,20 @@ export default function QueryPage() {
             </div>
           ) : (
             <>
-              {decoratedHistory.map((msg, i) => {
-                const isLastAssistant = msg.role === "assistant" && i === decoratedHistory.length - 1;
+              {messages.map((msg, i) => {
+                const isLastAssistant = msg.role === "assistant" && i === messages.length - 1;
                 const regenerateQuestion = isLastAssistant ? msg.question : undefined;
                 return (
                   <MessageBlock
                     key={msg.id}
                     msg={msg}
-                    retrieval={isLastAssistant ? lastRetrieval : undefined}
-                    onRegenerate={regenerateQuestion ? () => doSend(regenerateQuestion) : undefined}
+                    retrieval={msg.retrieval}
+                    models={msg.models}
+                    streaming={isLastAssistant && streaming}
+                    onRegenerate={!streaming && regenerateQuestion ? () => doSend(regenerateQuestion) : undefined}
                   />
                 );
               })}
-              {pendingUserMsg && <MessageBlock msg={pendingUserMsg} />}
-              {pending && (
-                <MessageBlock msg={pending} streaming={streaming} models={pendingModels} retrieval={lastRetrieval} />
-              )}
-              {!pending && streaming && (
-                <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                  <span className="flex gap-1">
-                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-brand/70 [animation-delay:-0.3s]" />
-                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-brand/70 [animation-delay:-0.15s]" />
-                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-brand/70" />
-                  </span>
-                  检索中…
-                </div>
-              )}
             </>
           )}
           <div ref={bottomRef} />
@@ -386,7 +298,7 @@ export default function QueryPage() {
             disabled={streaming}
           />
           {streaming ? (
-            <Button size="icon" variant="destructive" className="h-10 w-10 shrink-0 rounded-xl" onClick={handleStop} aria-label="停止生成">
+            <Button size="icon" variant="destructive" className="h-10 w-10 shrink-0 rounded-xl" onClick={session.stop} aria-label="停止生成">
               <Square size={15} />
             </Button>
           ) : (
@@ -396,6 +308,13 @@ export default function QueryPage() {
           )}
         </div>
       </div>
+      <Dialog open={clearOpen} onClose={() => { if (!clearing) setClearOpen(false); }} title="清空聊天记录">
+        <p className="text-sm text-muted-foreground">这会删除全部聊天历史，无法撤销。请先复制需要保留的内容。</p>
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="outline" disabled={clearing} onClick={() => setClearOpen(false)}>保留记录</Button>
+          <Button variant="destructive" loading={clearing} onClick={handleClear}>确认清空</Button>
+        </div>
+      </Dialog>
     </div>
   );
 }

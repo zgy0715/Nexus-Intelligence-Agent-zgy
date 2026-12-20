@@ -135,7 +135,7 @@ const CONFIG_GROUPS: { label: string; icon: React.ElementType; match: (k: string
   { label: "Embedding", icon: Boxes, match: (k) => k.includes("EMBED") },
   { label: "向量存储", icon: Database, match: (k) => k.includes("VECTOR") || k.includes("QDRANT") || k.includes("FAISS") },
   { label: "基础设施", icon: Server, match: (k) => k.includes("REDIS") || k.includes("MYSQL") },
-  { label: "爬取 / Agent", icon: Globe, match: (k) => k.includes("CRAWL") || k.includes("MAX_CONCURRENT") },
+  { label: "爬取 / Agent", icon: Globe, match: (k) => k.includes("CRAWL") || k.includes("AGENT") || k.includes("MAX_CONCURRENT") },
   {
     label: "RAG 参数",
     icon: SlidersHorizontal,
@@ -177,6 +177,13 @@ export default function SettingsPage() {
         }
       />
 
+      <Card className="mb-5 p-4 text-sm leading-relaxed">
+        <p>这里展示当前生效的配置。请在后端环境变量或 backend/.env 中修改，重启后端后刷新此页。</p>
+        <p className="mt-1 text-muted-foreground">MySQL：启动服务并配置 MYSQL_URL；Redis：启动服务并配置 REDIS_URL；主力模型：配置对应的 API Key 和地址。辅助模型可选。</p>
+        <p className="mt-1 text-muted-foreground">正文存储在本机；使用云端模型时，任务、问题及相关正文会发送给所选模型服务商。</p>
+        {main?.error && <p role="alert" className="mt-2 text-destructive">主力模型：{main.error}</p>}
+        {(configQuery.isError || statusQuery.isError) && <p role="alert" className="mt-2 text-destructive">配置或服务状态加载失败，请重试。</p>}
+      </Card>
       <div className="grid gap-6 lg:grid-cols-[340px_minmax(0,1fr)]">
         {/* 左栏：服务状态 + 模型分工 */}
         <div className="space-y-3">

@@ -13,6 +13,7 @@ const QueryPage = lazy(() => import("./pages/QueryPage"));
 const DataPage = lazy(() => import("./pages/DataPage"));
 const MonitorPage = lazy(() => import("./pages/MonitorPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
 
 function PageFallback() {
   return (
@@ -40,6 +41,7 @@ export default function App() {
           }
         />
         <Route element={<Layout />}>
+          <Route path="*" element={<Suspense fallback={<PageFallback />}><NotFoundPage /></Suspense>} />
           <Route
             path="/agent"
             element={

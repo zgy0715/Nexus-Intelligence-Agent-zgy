@@ -33,6 +33,7 @@ import { cn, timeAgo } from "@/lib/utils";
 const STATUS_BADGE: Record<string, { text: string; className: string }> = {
   completed: { text: "上次成功", className: "text-success border-success/30 bg-success/10" },
   failed: { text: "上次失败", className: "text-destructive border-destructive/30 bg-destructive/10" },
+  partial: { text: "上次部分完成", className: "text-amber-600 border-amber-500/30" },
 };
 
 function intervalLabel(minutes: number): string {
@@ -303,6 +304,9 @@ export default function SchedulesPage() {
         <div className="space-y-3">
           {Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-20" />)}
         </div>
+      ) : schedulesQuery.isError ? (
+        <Card><EmptyState icon={CalendarClock} title="定时任务加载失败" description="请检查 MySQL 连接后重试，现有任务不会在这里显示为空列表。"
+          action={<Button variant="outline" onClick={() => schedulesQuery.refetch()}>重新加载</Button>} /></Card>
       ) : schedules.length === 0 ? (
         <Card>
           <EmptyState

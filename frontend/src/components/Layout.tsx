@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { CommandPalette } from "./CommandPalette";
 import { ModelChip } from "./ModelChip";
+import { ServiceNotice } from "./ServiceNotice";
 import { useStore, THEMES } from "../store";
 import { usePageTitle } from "@/hooks/usePageTitle";
 import { cn } from "@/lib/utils";
@@ -132,6 +133,7 @@ export default function Layout() {
             ))}
           </div>
         </nav>
+        <ServiceNotice />
       </header>
 
       <CommandPalette />

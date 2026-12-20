@@ -11,6 +11,8 @@ import { toast } from "sonner";
 import { api } from "@/api/client";
 import type { AgentStartParams } from "@/api/client";
 import type { AgentEvent, AgentFinding, AgentUsage } from "@/types";
+import { agentTerminalStatus, type AgentTerminalStatus } from "@/lib/taskStatus";
+import { SSE_RECONNECTING_MESSAGE } from "@/api/errors";
 
 export interface AgentProgress {
   pages_used: number;
@@ -21,7 +23,7 @@ export interface AgentProgress {
   visited: number;
 }
 
-export type AgentRunStatus = "idle" | "starting" | "running" | "finished" | "error";
+export type AgentRunStatus = "idle" | "starting" | "running" | AgentTerminalStatus;
 
 export interface TokenPoint {
   /** Agent 步数（1 起） */
@@ -85,6 +87,7 @@ export function useAgentRun() {
   const applyEvent = useCallback((e: AgentEvent, opts?: { silent?: boolean }) => {
     setSnapshot((prev) => {
       const next: AgentSnapshot = { ...prev };
+      if (next.error === SSE_RECONNECTING_MESSAGE) next.error = "";
       switch (e.type) {
         case "start":
           next.status = "running";
@@ -132,7 +135,7 @@ export function useAgentRun() {
         case "finish": {
           next.report = e.report;
           next.finishReason = e.reason;
-          next.status = "finished";
+          next.status = agentTerminalStatus(e.status, prev.status === "error");
           if (e.usage) next.usage = e.usage;
           // finish 携带完整发现列表，兜底补齐（事件丢失时侧栏不残缺）
           if (Array.isArray(e.findings) && e.findings.length > 0) {
@@ -140,7 +143,8 @@ export function useAgentRun() {
           }
           next.timeline = [...prev.timeline, e].slice(-MAX_TIMELINE);
           if (!opts?.silent) {
-            toast.success("Agent 任务完成", { description: e.reason });
+            if (next.status === "finished") toast.success("Agent 任务完成", { description: e.reason });
+            else if (next.status !== "error") toast.info("Agent 任务已结束", { description: e.reason });
           }
           break;
         }
@@ -169,7 +173,7 @@ export function useAgentRun() {
         cleanupRef.current = api.subscribeAgent(
           res.run_id,
           (e) => applyEvent(e),
-          () => setSnapshot((prev) => (prev.status === "running" ? { ...prev, status: "finished" } : prev)),
+          () => setSnapshot((prev) => (prev.status === "running" ? { ...prev, status: "error", error: "事件流已结束，但没有收到任务最终状态，请查看历史运行" } : prev)),
           (err) => {
             setSnapshot((prev) => ({ ...prev, error: err }));
             toast.error("事件流中断", { description: err });
@@ -214,7 +218,7 @@ export function useAgentRun() {
         setSnapshot((prev) => ({
           ...prev,
           runId,
-          status: replay.finished ? "finished" : "running",
+          status: replay.finished ? agentTerminalStatus(prev.status, prev.status === "error") : "running",
           replaying: true,
         }));
       } catch (e) {

@@ -19,6 +19,7 @@ import type {
   CostReport,
   SiteChange,
 } from '@/types';
+import { apiErrorMessage, SSE_RECONNECTING_MESSAGE } from './errors';
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') || '/api';
 
@@ -66,7 +67,7 @@ function subscribeSSE<T>(
     // readyState=CONNECTING 表示浏览器会自动重连（服务端有心跳），
     // 此时只是提示，不要立刻关闭长连接。
     if (es.readyState === EventSource.CONNECTING) {
-      onError('连接不稳定，正在重连…');
+      onError(SSE_RECONNECTING_MESSAGE);
       return;
     }
     es.close();
@@ -86,14 +87,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   if (!res.ok) {
     // 尽量还原后端返回的 detail 字段，而不是把整段 JSON 拼进消息
     const raw = await res.text().catch(() => '');
-    let detail = '';
-    try {
-      const parsed = JSON.parse(raw) as { detail?: unknown };
-      if (typeof parsed.detail === 'string') detail = parsed.detail;
-    } catch {
-      detail = raw;
-    }
-    throw new Error(detail || `请求失败: HTTP ${res.status}`);
+    throw new Error(apiErrorMessage(raw, res.status));
   }
   const text = await res.text();
   if (!text) {
@@ -192,6 +186,7 @@ export const api = {
     signal?.addEventListener('abort', onAbort);
 
     (async () => {
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       try {
         const res = await fetch(`${BASE_URL}/query/stream`, {
           method: 'POST',
@@ -201,17 +196,19 @@ export const api = {
         });
         if (!res.ok || !res.body) {
           const raw = await res.text().catch(() => '');
-          onEvent({ type: 'error', message: raw.slice(0, 200) || `HTTP ${res.status}` });
+          onEvent({ type: 'error', message: apiErrorMessage(raw, res.status) });
           return;
         }
-        const reader = res.body.getReader();
+        reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
         let finished = false;
+        let terminal = false;
         while (!finished) {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
+          buffer = buffer.replace(/\r\n/g, '\n');
           const blocks = buffer.split('\n\n');
           buffer = blocks.pop() ?? '';
           for (const block of blocks) {
@@ -223,17 +220,24 @@ export const api = {
               break;
             }
             try {
-              onEvent(JSON.parse(payload) as QueryStreamEvent);
+              const event = JSON.parse(payload) as QueryStreamEvent;
+              if (event.type === 'done' || event.type === 'error') terminal = true;
+              onEvent(event);
             } catch {
               /* 跳过坏帧 */
             }
           }
+        }
+        if (!terminal && !controller.signal.aborted) {
+          onEvent({ type: 'error', message: '回答连接意外结束，已保留收到的内容，请重试' });
         }
       } catch (e) {
         if (!(e instanceof DOMException && e.name === 'AbortError')) {
           onEvent({ type: 'error', message: e instanceof Error ? e.message : String(e) });
         }
       } finally {
+        await reader?.cancel().catch(() => {});
+        reader?.releaseLock();
         signal?.removeEventListener('abort', onAbort);
       }
     })();

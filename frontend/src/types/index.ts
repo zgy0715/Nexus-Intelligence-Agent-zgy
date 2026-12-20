@@ -6,7 +6,7 @@ export interface CrawlResult {
   url: string;
   timestamp?: string;
   created_at?: string;
-  status?: 'queued' | 'pending' | 'running' | 'completed' | 'failed';
+  status?: 'queued' | 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
   extracted_data?: Record<string, unknown>;
   domain?: string;
   title?: string;
@@ -77,7 +77,7 @@ export type QueryStreamEvent =
       models?: { answer?: string };
     }
   | { type: 'delta'; text: string }
-  | { type: 'done'; mode: 'rag' | 'chat' }
+  | { type: 'done'; mode: 'rag' | 'chat' | 'error'; history_saved?: boolean; message_ids?: string[] }
   | { type: 'error'; message: string };
 
 // ── 自主 Agent ────────────────────────────────────────────────────

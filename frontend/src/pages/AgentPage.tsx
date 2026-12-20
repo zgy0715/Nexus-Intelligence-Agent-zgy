@@ -35,6 +35,10 @@ const STATUS_BADGE: Record<string, { text: string; className: string }> = {
   running: { text: "运行中", className: "text-blue-500 border-blue-500/30 bg-blue-500/10" },
   finished: { text: "已完成", className: "text-emerald-500 border-emerald-500/30 bg-emerald-500/10" },
   error: { text: "出错", className: "text-destructive border-destructive/30 bg-destructive/10" },
+  cancelled: { text: "已取消", className: "text-muted-foreground" },
+  partial: { text: "部分完成", className: "text-amber-600" },
+  budget_exhausted: { text: "预算耗尽", className: "text-amber-600" },
+  no_progress: { text: "无新进展", className: "text-amber-600" },
 };
 
 function Stepper({
@@ -90,7 +94,7 @@ export default function AgentPage() {
   const { snapshot, start, cancel, reset, loadReplay } = useAgentRun();
   const running = snapshot.status === "running" || snapshot.status === "starting";
   const busy = snapshot.status === "starting";
-  const showRuntime = snapshot.replaying || snapshot.status === "running" || snapshot.status === "finished" || snapshot.status === "error";
+  const showRuntime = snapshot.replaying || (snapshot.status !== "idle" && snapshot.status !== "starting");
 
   const startEvent = useMemo(
     () => snapshot.timeline.find((e) => e.type === "start"),
@@ -114,7 +118,7 @@ export default function AgentPage() {
     await start(params);
   };
 
-  const badge = STATUS_BADGE[snapshot.replaying ? "finished" : snapshot.status];
+  const badge = STATUS_BADGE[snapshot.status];
   const statusText = snapshot.replaying ? "回放" : (badge?.text ?? snapshot.status);
 
   return (

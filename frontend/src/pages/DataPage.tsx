@@ -135,6 +135,8 @@ function DetailDialog({ item, onClose }: { item: CrawlResult | null; onClose: ()
 
       {detailQuery.isLoading ? (
         <Skeleton className="h-48 w-full" />
+      ) : detailQuery.isError ? (
+        <p role="alert" className="py-6 text-sm text-destructive">详情加载失败，请检查连接后重试。</p>
       ) : activeTab === "data" ? (
         <div className="rounded-lg border bg-muted/30 p-3">
           {detail?.extracted_data && Object.keys(detail.extracted_data).length > 0 ? (
@@ -188,6 +190,7 @@ export default function DataPage() {
   const total = dataQuery.data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const stats = statsQuery.data;
+  const canExport = !dataQuery.isError && !!dataQuery.data;
 
   return (
     <div className="mx-auto max-w-[1440px] p-4 lg:p-8">
@@ -195,15 +198,14 @@ export default function DataPage() {
         icon={Database}
         eyebrow="情报 · Knowledge"
         title="数据浏览"
-        subtitle={`已爬取的结构化数据（共 ${total} 条）`}
+        subtitle={dataQuery.isError ? "数据暂不可用，请检查数据库连接" : `已爬取的结构化数据（共 ${total} 条）`}
         actions={
           <>
-            <Button variant="outline" size="sm" asChild>
-              <a href={api.dataExportUrl("json")} download="nia-data-export.json">导出 JSON</a>
-            </Button>
-            <Button variant="outline" size="sm" asChild>
-              <a href={api.dataExportUrl("csv")} download="nia-data-export.csv">导出 CSV</a>
-            </Button>
+            {(["json", "csv"] as const).map((format) => (
+              <Button key={format} variant="outline" size="sm" asChild={canExport} disabled={!canExport}>
+                {canExport ? <a href={api.dataExportUrl(format)} download={`nia-data-export.${format}`}>导出 {format.toUpperCase()}</a> : `导出 ${format.toUpperCase()}`}
+              </Button>
+            ))}
             <Button variant="outline" size="sm" onClick={() => queryClient.invalidateQueries({ queryKey: ["data"] })}>
               <Search className="h-4 w-4" /> 刷新
             </Button>
@@ -214,14 +216,14 @@ export default function DataPage() {
       {/* 知识库总览统计卡 */}
       <div className="mb-4 grid grid-cols-2 gap-3 xl:grid-cols-4">
         {[
-          { label: "文档总数", value: (stats?.total ?? 0).toLocaleString(), sub: "crawled_data 记录" },
+          { label: "文档总数", value: (stats?.total ?? 0).toLocaleString(), sub: "已保存的文档" },
           { label: "站点数", value: (stats?.domains ?? 0).toLocaleString(), sub: "去重域名" },
           { label: "正文总字数", value: compactNumber(stats?.chars ?? 0), sub: "提取正文累计" },
           { label: "最近更新", value: stats?.latest ? timeAgo(stats.latest) : "—", sub: "最新采集时间" },
         ].map((c) => (
           <Card key={c.label} className="p-3.5">
             <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">{c.label}</p>
-            <p className="mt-1 text-xl font-bold tabular-nums tracking-tight text-foreground">{c.value}</p>
+            <p className="mt-1 text-xl font-bold tabular-nums tracking-tight text-foreground">{statsQuery.isError ? "—" : c.value}</p>
             <p className="mt-0.5 text-[11px] text-muted-foreground">{c.sub}</p>
           </Card>
         ))}
@@ -239,7 +241,7 @@ export default function DataPage() {
           />
         </div>
         <span className="ml-auto font-mono text-[11px] tabular-nums text-muted-foreground">
-          {total} rows · page {page}/{totalPages}
+          {dataQuery.isError ? "数据数量暂不可用" : `共 ${total} 条 · 第 ${page}/${totalPages} 页`}
         </span>
       </div>
 
@@ -251,6 +253,9 @@ export default function DataPage() {
               <Skeleton key={i} className="h-12 w-full" />
             ))}
           </div>
+        ) : dataQuery.isError ? (
+          <EmptyState icon={Database} title="数据加载失败" description="数据库连接异常，当前无法确认数据数量。恢复连接后重试。"
+            action={<Button variant="outline" onClick={() => { dataQuery.refetch(); statsQuery.refetch(); }}>重新加载</Button>} />
         ) : rows.length === 0 ? (
           <EmptyState
             icon={Database}
