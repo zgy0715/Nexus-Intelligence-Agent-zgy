@@ -6,7 +6,7 @@ export interface CrawlResult {
   url: string;
   timestamp?: string;
   created_at?: string;
-  status?: 'queued' | 'pending' | 'running' | 'completed' | 'failed';
+  status?: 'queued' | 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
   extracted_data?: Record<string, unknown>;
   domain?: string;
   title?: string;
@@ -21,6 +21,11 @@ export interface CrawlResult {
   message?: string;
   /** 仅 GET /api/data/{id} 详情返回 */
   raw_html?: string;
+  project_id?: string;
+  index_status?: 'pending' | 'indexing' | 'indexed' | 'failed' | string;
+  index_error?: string | null;
+  indexed_at?: string | null;
+  metadata?: Record<string, unknown>;
 }
 
 export interface Source {
@@ -28,6 +33,9 @@ export interface Source {
   title?: string;
   snippet?: string;
   content_snippet?: string;
+  crawled_data_id?: string;
+  chunk_index?: number;
+  score?: number;
 }
 
 export interface ChatMessage {
@@ -77,7 +85,7 @@ export type QueryStreamEvent =
       models?: { answer?: string };
     }
   | { type: 'delta'; text: string }
-  | { type: 'done'; mode: 'rag' | 'chat' }
+  | { type: 'done'; mode: 'rag' | 'chat' | 'error' | 'insufficient'; history_saved?: boolean; message_ids?: string[]; project_id?: string; session_id?: string }
   | { type: 'error'; message: string };
 
 // ── 自主 Agent ────────────────────────────────────────────────────
@@ -169,6 +177,7 @@ export interface AgentFinding {
 }
 
 export interface AgentRunSummary {
+  project_id?: string;
   run_id: string;
   goal: string;
   seeds: string[];
@@ -180,11 +189,172 @@ export interface AgentRunSummary {
   finding_count?: number;
 }
 
-/** 历史回放端点（GET /api/agent/{run_id}/events）的响应 */
+/** 历史回放端点（GET /api/agent/{run_id}/events 或 /api/tasks/{id}/events）的响应 */
 export interface AgentEventReplay {
   run_id: string;
   finished: boolean;
   events: AgentEvent[];
+  status?: string | null;
+  next_after?: number;
+  has_more?: boolean;
+  events_available?: boolean;
+  events_expired?: boolean;
+  incomplete?: boolean;
+  message?: string;
+  snapshot?: {
+    status?: string;
+    goal?: string;
+    report?: string;
+    findings?: AgentFinding[];
+    error?: string;
+    pages_used?: number;
+    steps_used?: number;
+    finding_count?: number;
+    usage?: AgentUsage;
+  } | null;
+}
+
+// ── 统一任务中心（Agent / 批量 / 单页） ──────────────────────────────
+
+export type UnifiedTaskKind = 'agent' | 'batch' | 'single' | 'schedule';
+export type UnifiedTaskStatus =
+  | 'running'
+  | 'queued'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted';
+
+export interface UnifiedTaskSummary {
+  id: string;
+  kind: UnifiedTaskKind;
+  status: UnifiedTaskStatus;
+  raw_status: string;
+  title: string;
+  created_at?: string | null;
+  finished_at?: string | null;
+  config: Record<string, unknown>;
+  summary: Record<string, unknown>;
+  message?: string;
+  error?: string;
+  events: { streaming: boolean; retention_hours: number };
+  can_cancel: boolean;
+  can_retry: boolean;
+  retry_of?: string | null;
+}
+
+export interface UnifiedTaskDetail extends UnifiedTaskSummary {
+  report: string;
+  findings: AgentFinding[];
+  extracted_data?: Record<string, unknown>;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  description?: string;
+  is_default?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TopicSourceItem {
+  url: string;
+  type?: string;
+}
+
+export interface Topic {
+  id: string;
+  project_id: string;
+  name: string;
+  description?: string;
+  sources: string[];
+  keywords?: string[];
+  interval_minutes: number;
+  max_pages?: number;
+  max_depth?: number;
+  report_template?: string;
+  enabled: boolean;
+  schedule_id?: string;
+  last_run_at?: string | null;
+  next_run_at?: string | null;
+  last_status?: string;
+  created_at?: string;
+}
+
+export interface TopicReportSummary {
+  id: string;
+  topic_id: string;
+  task_id?: string;
+  title: string;
+  stats?: { documents?: number; changes?: number; llm_summary?: boolean };
+  created_at?: string;
+}
+
+export interface TopicReportDetail extends TopicReportSummary {
+  content: string;
+}
+
+export interface DataVersion {
+  id: string;
+  field_name: string;
+  version_number?: number;
+  created_at?: string | null;
+  old_value?: string;
+  new_value?: string;
+}
+
+export interface SetupChecklistItem {
+  key: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+  hint?: string;
+}
+
+export interface SetupChecklist {
+  ready: boolean;
+  mode: string;
+  version: string;
+  items: SetupChecklistItem[];
+  embedding_cache?: { dir: string; exists: boolean; files: number; size_mb: number; model: string; provider: string };
+}
+
+export interface DiagnoseLayer {
+  layer: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface DiagnoseResult {
+  ok: boolean;
+  error_type: string;
+  layers: DiagnoseLayer[];
+  suggestion: string;
+}
+
+export interface TaskEvent {
+  seq: number;
+  /** Agent 事件类型（start/thought/...）或批量/单页事件名 */
+  type?: string;
+  event?: string;
+  [key: string]: unknown;
+}
+
+export interface TaskEventsResponse {
+  task_id: string;
+  kind: UnifiedTaskKind;
+  status: string;
+  finished: boolean;
+  events: TaskEvent[];
+  next_after: number;
+  has_more: boolean;
+  events_available: boolean;
+  events_expired: boolean;
+  incomplete: boolean;
+  message: string;
+  snapshot?: Record<string, unknown> | null;
 }
 
 // ── 批量 / 整站爬取 ───────────────────────────────────────────────

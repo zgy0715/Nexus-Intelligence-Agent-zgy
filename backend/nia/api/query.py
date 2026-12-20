@@ -6,13 +6,16 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 
-from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, field_validator
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
 from nia.utils.config import Config
 from nia.utils.timeutil import utcnow
+from nia.api.prerequisites import require_llm_configured
+from nia.api.projects import resolve_project_id, require_project
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,10 @@ def _get_db():
 
 class QueryRequest(BaseModel):
     question: str
+    project_id: str | None = Field(None, max_length=64)
+    session_id: str | None = Field(None, max_length=64)
+    # 仅基于知识库回答：检索无证据时明确说明，不降级普通聊天
+    knowledge_only: bool = False
 
     @field_validator("question")
     @classmethod
@@ -47,10 +54,16 @@ async def _run_sync(fn, *args):
     return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
 
 
-async def _recent_history() -> list[dict]:
-    """最近若干轮对话消息（多轮上下文）。失败返回空，不影响问答主流程。"""
+async def _recent_history(project_id: str = "default", session_id: str | None = None) -> list[dict]:
+    """同一项目 + 同一会话最近若干轮消息（避免其它主题/会话串上下文）。"""
     def _read() -> list[dict]:
-        messages = _get_db().list("chat_history", order_by="created_at", limit=Config.QA_HISTORY_MESSAGES)
+        filters: dict = {"project_id": project_id}
+        if session_id:
+            filters["session_id"] = session_id
+        messages = _get_db().list(
+            "chat_history", filters=filters, order_by="created_at",
+            limit=Config.QA_HISTORY_MESSAGES, exclude=("sources",),
+        )
         messages.reverse()  # 按时间正序
         out = []
         for m in messages:
@@ -67,29 +80,40 @@ async def _recent_history() -> list[dict]:
         return []
 
 
-async def _save_history(question: str, answer: str, sources: list) -> None:
+async def _save_history(
+    question: str, answer: str, sources: list,
+    project_id: str = "default", session_id: str | None = None,
+) -> list[str]:
+    message_ids: list[str] = []
+    session = session_id or uuid.uuid4().hex
+
     def _write():
-        from uuid import uuid4
         collection = _get_db()
         now = utcnow()
+        message_ids.extend([str(uuid.uuid4()), str(uuid.uuid4())])
         collection.insert_many("chat_history", [
-            {"id": str(uuid4()), "role": "user", "content": question, "sources": None, "created_at": now},
-            {"id": str(uuid4()), "role": "assistant", "content": answer, "sources": sources, "created_at": now},
+            {"id": message_ids[0], "role": "user", "content": question, "sources": None,
+             "project_id": project_id, "session_id": session, "created_at": now},
+            {"id": message_ids[1], "role": "assistant", "content": answer, "sources": sources,
+             "project_id": project_id, "session_id": session, "created_at": now},
         ])
-        total = collection.count("chat_history")
-        if total > CHAT_HISTORY_MAX * 2:
-            excess = total - CHAT_HISTORY_MAX * 2
-            oldest = collection.list("chat_history", order_by="created_at", descending=False, limit=excess)
-            ids = [doc["id"] for doc in oldest]
-            for message_id in ids:
-                collection.delete("chat_history", filters={"id": message_id})
+        # 仅修剪当前会话历史，不影响其它项目/会话
+        rows = collection.list(
+            "chat_history", filters={"project_id": project_id, "session_id": session},
+            order_by="created_at", limit=CHAT_HISTORY_MAX * 2 + 20,
+        )
+        if len(rows) > CHAT_HISTORY_MAX * 2:
+            for doc in rows[CHAT_HISTORY_MAX * 2:]:
+                collection.delete("chat_history", filters={"id": doc["id"]})
 
     try:
         await _run_sync(_write)
+        return message_ids
     except SQLAlchemyError as e:
         logger.warning(f"Failed to save chat history: {e}")
     except Exception as e:
         logger.warning(f"Failed to save chat history: {e}")
+    return []
 
 
 _rag_backoff_until = 0.0
@@ -97,7 +121,7 @@ _rag_backoff_until = 0.0
 RAG_BACKOFF_SECONDS = 300.0
 
 
-async def _try_rag(question: str, history: list[dict] | None = None) -> dict | None:
+async def _try_rag(question: str, history: list[dict] | None = None, project_id: str = "default", knowledge_only: bool = False) -> dict | None:
     """尝试 RAG 检索。超时/失败/退避期内返回 None（调用方降级为普通聊天）。"""
     global _rag_backoff_until
     if time.monotonic() < _rag_backoff_until:
@@ -109,7 +133,7 @@ async def _try_rag(question: str, history: list[dict] | None = None) -> dict | N
         async def _rag_answer(q: str) -> dict:
             # 引擎构造（ONNX 模型加载）与检索都是阻塞调用，放进线程池执行
             engine = await aget_rag_engine()
-            return await engine.aquery(q, history=history)
+            return await engine.aquery(q, history=history, project_id=project_id)
 
         result = await asyncio.wait_for(
             _rag_answer(question), timeout=max(5.0, Config.RAG_TIMEOUT)
@@ -130,17 +154,20 @@ async def _try_rag(question: str, history: list[dict] | None = None) -> dict | N
 
 
 @router.post("")
-async def query_smart(req: QueryRequest):
+async def query_smart(req: QueryRequest, request: Request):
     """智能问答：先尝试 RAG 检索，相关性不足或检索不可用时降级为普通聊天。"""
+    require_llm_configured()
+    project_id = require_project(resolve_project_id(request, req.project_id))
+    session_id = req.session_id or uuid.uuid4().hex
     question = req.question
     answer = ""
     sources: list = []
     mode = "chat"
     rag_ok = False
-    history = await _recent_history()
+    history = await _recent_history(project_id, session_id)
 
-    # 第一步：尝试 RAG 检索
-    rag_result = await _try_rag(question, history)
+    # 第一步：尝试 RAG 检索（限定当前项目）
+    rag_result = await _try_rag(question, history, project_id)
     if rag_result:
         relevance = float(rag_result.get("relevance") or 0.0)
         rag_sources = rag_result.get("sources") or []
@@ -155,8 +182,11 @@ async def query_smart(req: QueryRequest):
                 relevance, Config.RAG_THRESHOLD, len(rag_sources),
             )
 
-    # 第二步：降级为普通聊天
-    if not rag_ok:
+    if not rag_ok and req.knowledge_only:
+        answer = "当前知识库中没有找到与该问题足够相关的证据（未命中任何文档）。建议先采集相关来源，或关闭“仅基于知识库”。"
+        mode = "insufficient"
+    elif not rag_ok:
+        # 第二步：降级为普通聊天
         try:
             llm = _get_ai_client()
             answer = await llm.achat(
@@ -172,69 +202,73 @@ async def query_smart(req: QueryRequest):
             answer = "抱歉，暂时无法回答你的问题（LLM 服务不可用）。"
             mode = "error"
 
-    await _save_history(question, answer, sources)
-    return {"answer": answer, "sources": sources, "mode": mode}
+    await _save_history(question, answer, sources, project_id, session_id)
+    return {"answer": answer, "sources": sources, "mode": mode, "project_id": project_id, "session_id": session_id}
 
 
 @router.post("/stream")
-async def query_stream(req: QueryRequest):
+async def query_stream(req: QueryRequest, request: Request):
     """流式问答（SSE）：先发 sources（含混合检索 debug 信息），再逐 token 输出答案。
 
-    检索无结果时降级为普通聊天流（mode=chat）。结束后落聊天历史。
+    按项目限定检索范围；knowledge_only 时无证据不编造。
+    结束后落聊天历史（携带 project_id / session_id），并返回消息主键。
     """
     from fastapi.responses import StreamingResponse
+    require_llm_configured()
+    project_id = require_project(resolve_project_id(request, req.project_id))
+    session_id = req.session_id or uuid.uuid4().hex
 
     async def generator():
         answer_parts: list[str] = []
         sources: list = []
         mode = "chat"
-        history = await _recent_history()
+        failed = False
+        history = await _recent_history(project_id, session_id)
         try:
             from nia.rag.rag_engine import aget_rag_engine
 
-            try:
+            # 限制模型加载、检索和回答的总耗时；客户端会保留已经收到的片段。
+            async with asyncio.timeout(max(5.0, Config.RAG_TIMEOUT + Config.LLM_TIMEOUT)):
                 engine = await aget_rag_engine()
-                async for chunk in engine.aquery_stream(req.question, history=history):
+                async for chunk in engine.aquery_stream(
+                    req.question, history=history, project_id=project_id,
+                    knowledge_only=req.knowledge_only,
+                ):
                     if chunk["type"] == "sources":
                         sources = chunk.get("sources") or []
-                        mode = "rag"
-                        yield f"data: {json.dumps({'type': 'sources', 'sources': sources, 'relevance': chunk.get('relevance', 0.0), 'debug': chunk.get('debug', {})}, ensure_ascii=False)}\n\n"
                     elif chunk["type"] == "delta":
                         answer_parts.append(chunk["text"])
-                        yield f"data: {json.dumps({'type': 'delta', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
                     elif chunk["type"] == "done":
                         mode = chunk.get("mode", mode)
+                        continue
                     elif chunk["type"] == "error":
-                        yield f"data: {json.dumps({'type': 'error', 'message': chunk['message']}, ensure_ascii=False)}\n\n"
-            except asyncio.TimeoutError:
-                yield "data: {\"type\": \"error\", \"message\": \"回答超时\"}\n\n"
-            except Exception as e:
-                logger.warning(f"stream query failed: {e}")
-                yield f"data: {json.dumps({'type': 'error', 'message': str(e)[:200]}, ensure_ascii=False)}\n\n"
+                        failed = True
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                    if failed:
+                        break
+        except asyncio.TimeoutError:
+            failed = True
+            yield 'data: {"type": "error", "message": "回答超时，已保留收到的内容，请稍后重试"}\n\n'
+        except Exception as e:
+            failed = True
+            logger.warning("stream query failed: %s", e)
+            yield 'data: {"type": "error", "message": "检索或模型服务不可用，请检查系统设置后重试"}\n\n'
 
-            answer = "".join(answer_parts)
-            # 无检索结果的兜底：普通聊天（流式路径引擎已处理；此处只兜 error 空答案）
-            if not answer.strip():
-                try:
-                    llm = _get_ai_client()
-                    answer = await llm.achat(
-                        [
-                            {"role": "system", "content": "你是一个智能助手。用中文回答用户的问题，回答要简洁准确。"},
-                            *history,
-                            {"role": "user", "content": req.question},
-                        ],
-                        temperature=0.7,
-                    )
-                    mode = "chat"
-                    yield f"data: {json.dumps({'type': 'delta', 'text': answer}, ensure_ascii=False)}\n\n"
-                except Exception as e:
-                    logger.error(f"LLM chat fallback failed: {e}")
-
-            if answer.strip():
-                await _save_history(req.question, answer, sources)
-            yield f"data: {json.dumps({'type': 'done', 'mode': mode}, ensure_ascii=False)}\n\n"
-        finally:
-            yield "data: [DONE]\n\n"
+        answer = "".join(answer_parts)
+        if not failed and not answer.strip():
+            failed = True
+            yield 'data: {"type": "error", "message": "模型没有返回回答，请重试"}\n\n'
+        message_ids = (
+            await _save_history(req.question, answer, sources, project_id, session_id)
+            if not failed else []
+        )
+        result = {
+            "type": "done", "mode": "error" if failed else mode,
+            "history_saved": bool(message_ids), "message_ids": message_ids,
+            "project_id": project_id, "session_id": session_id,
+        }
+        yield f"data: {json.dumps(result, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
 
     return StreamingResponse(
         generator(),
@@ -265,30 +299,87 @@ def close_ai_client() -> None:
             _ai_client = None
 
 
-@router.get("/history")
-async def get_chat_history(limit: int = Query(50, ge=1, le=200)):
-    """获取聊天历史（最新的 N 轮；每轮包含 user + assistant 两条）。"""
+@router.get("/sessions")
+async def list_chat_sessions(request: Request, project_id: str | None = Query(None)):
+    """当前项目的会话列表（按最后活动时间倒序）。"""
+    pid = resolve_project_id(request, project_id)
+
     def _read():
-        messages = _get_db().list("chat_history", order_by="created_at", limit=limit * 2)
-        messages.reverse()  # 按时间正序
+        rows = _get_db().list(
+            "chat_history", filters={"project_id": pid}, order_by="created_at",
+            limit=500, exclude=("sources",),
+        )
+        sessions: dict[str, dict] = {}
+        for m in reversed(rows):  # created_at 倒序 → 反转为正序
+            sid = m.get("session_id") or "legacy"
+            item = sessions.setdefault(sid, {
+                "session_id": sid, "title": "", "count": 0,
+                "created_at": None, "updated_at": None,
+            })
+            item["count"] += 1
+            content = (m.get("content") or "").strip()
+            if m.get("role") == "user" and content and not item["title"]:
+                item["title"] = content[:40]
+            ts = m.get("created_at")
+            iso = ts.isoformat() if hasattr(ts, "isoformat") else (str(ts) if ts else None)
+            if iso:
+                item["updated_at"] = iso
+                if not item["created_at"]:
+                    item["created_at"] = iso
+        out = list(sessions.values())
+        out.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
+        return out
+
+    try:
+        return {"sessions": await _run_sync(_read)}
+    except SQLAlchemyError as e:
+        logger.warning(f"Failed to read chat sessions: {e}")
+        raise HTTPException(503, "无法读取会话列表，请检查 MySQL 连接后重试") from e
+
+
+@router.get("/history")
+async def get_chat_history(
+    request: Request,
+    session_id: str | None = Query(None),
+    project_id: str | None = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+):
+    """获取聊天历史（限定项目；给定 session_id 时仅该会话）。"""
+    pid = resolve_project_id(request, project_id)
+
+    def _read():
+        filters: dict = {"project_id": pid}
+        if session_id:
+            filters["session_id"] = session_id
+        messages = _get_db().list("chat_history", filters=filters, order_by="created_at", limit=limit * 2)
+        messages.reverse()
         return messages
 
     try:
         messages = await _run_sync(_read)
-        return {"history": messages, "count": len(messages)}
+        return {"history": messages, "count": len(messages), "project_id": pid}
     except SQLAlchemyError as e:
         logger.warning(f"Failed to read chat history: {e}")
-        return {"history": [], "count": 0}
+        raise HTTPException(503, "无法读取聊天历史，请检查 MySQL 连接后重试") from e
 
 
 @router.delete("/history")
-async def clear_chat_history():
-    """清空聊天历史"""
+async def clear_chat_history(
+    request: Request,
+    session_id: str | None = Query(None),
+    project_id: str | None = Query(None),
+):
+    """清空聊天历史：给定 session_id 只删该会话；否则清空当前项目历史。"""
+    pid = resolve_project_id(request, project_id)
+
     def _clear():
-        return _get_db().delete("chat_history")
+        filters: dict = {"project_id": pid}
+        if session_id:
+            filters["session_id"] = session_id
+        return _get_db().delete("chat_history", filters=filters)
 
     try:
         deleted = await _run_sync(_clear)
-        return {"message": "聊天记录已清空", "deleted": deleted}
+        return {"message": "聊天记录已清空", "deleted": deleted, "project_id": pid}
     except SQLAlchemyError as e:
         raise HTTPException(500, f"清空失败: {e}")

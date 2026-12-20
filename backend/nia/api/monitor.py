@@ -1,8 +1,9 @@
 import asyncio
 import logging
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 
+from nia.api.projects import resolve_project_id, require_project
 from nia.utils.config import Config
 
 logger = logging.getLogger(__name__)
@@ -23,7 +24,7 @@ def _get_report():
         try:
             import redis as redis_lib
 
-            redis_conn = redis_lib.from_url(Config.REDIS_URL, decode_responses=True)
+            redis_conn = redis_lib.from_url(Config.REDIS_URL, decode_responses=True, protocol=2)
         except Exception as e:
             logger.warning(f"monitor: redis unavailable: {e}")
         _report = DailyReport(get_db(), redis_conn)
@@ -34,28 +35,55 @@ async def _run(fn, *args):
     return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
 
 
-def _queue_pending() -> int:
-    """队列中等待/进行中的任务数（真实值，不再硬编码 0）。"""
-    from nia.api.crawl import _active_tasks
+def _scope(request: Request) -> str:
+    """监控与其它页面同口径：按当前知识库解析项目。"""
+    pid = resolve_project_id(request)
+    require_project(pid)
+    return pid
 
-    return _active_tasks()
+
+def _queue_pending(project_id: str | None = None) -> int:
+    """队列中等待/进行中的任务数（真实值，不再硬编码 0；按项目隔离）。"""
+    from nia.api.crawl import _active_tasks
+    from nia.api.agent import _active_runs
+    from nia.api.schedules import _running
+
+    pending = _active_tasks(project_id) + _active_runs(project_id)
+    if not _running:
+        return pending
+    if not project_id:
+        return pending + len(_running)
+    try:
+        from nia.storage.database import get_db
+
+        rows = get_db().list(
+            "crawl_schedules", columns=("id",), filters={"project_id": project_id}
+        )
+        owned = {r["id"] for r in rows}
+        pending += sum(1 for sid in _running if sid in owned)
+    except Exception as e:
+        logger.warning("monitor: schedule project scope failed: %s", e)
+        pending += len(_running)
+    return pending
 
 
 @router.get("/stats")
-async def get_monitor_stats():
+async def get_monitor_stats(request: Request):
+    project_id = _scope(request)
     try:
         report = _get_report()
-        stats = await _run(report.get_task_stats)
+        stats = await _run(report.get_task_stats, project_id)
     except Exception as e:
         logger.warning(f"monitor stats failed: {e}")
-        stats = {"total": 0, "success_rate": 0, "llm_calls": 0, "avg_llm_time_ms": 0}
+        stats = {"total": 0, "success_rate": 0, "llm_calls": 0, "avg_llm_time_ms": 0, "degraded": True}
 
     try:
-        pending = _queue_pending()
+        pending = _queue_pending(project_id)
     except Exception:
         pending = 0
 
     return {
+        "project_id": project_id,
         "total_tasks": stats.get("total", 0),
         "finished_tasks": stats.get("finished", 0),
         "success_rate": round(float(stats.get("success_rate", 0) or 0), 2),
@@ -72,31 +100,34 @@ async def get_monitor_stats():
 
 
 @router.get("/domains")
-async def get_domain_stats(days: int = 1):
+async def get_domain_stats(request: Request, days: int = 1):
     """近 days 天（含今天）的域名分布；前端「知识库站点构成」传大窗口取全部历史。"""
+    project_id = _scope(request)
     try:
         report = _get_report()
-        stats = await _run(report.get_domain_stats, days)
-        return {"domains": stats}
+        stats = await _run(report.get_domain_stats, days, project_id)
+        return {"domains": stats, "project_id": project_id}
     except Exception as e:
         logger.warning(f"monitor domains failed: {e}")
-        return {"domains": []}
+        return {"domains": [], "project_id": project_id}
 
 
 @router.get("/alert")
-async def check_alert():
+async def check_alert(request: Request):
+    project_id = _scope(request)
     try:
         report = _get_report()
-        alert = await _run(report.check_alert)
-        return {"alert": alert}
+        alert = await _run(report.check_alert, project_id)
+        return {"alert": alert, "project_id": project_id}
     except Exception as e:
         logger.warning(f"monitor alert failed: {e}")
-        return {"alert": f"监控检查失败: {str(e)[:200]}"}
+        return {"alert": f"监控检查失败: {str(e)[:200]}", "project_id": project_id}
 
 
 @router.get("/timeseries")
-async def get_timeseries(days: int = 14):
+async def get_timeseries(request: Request, days: int = 14):
     """按天聚合近 N 天的任务量 / 成功率 / LLM 均耗时（监控页时间序列图）。"""
+    project_id = _scope(request)
     def _query():
         from sqlalchemy import text
 
@@ -112,12 +143,13 @@ async def get_timeseries(days: int = 14):
                    SUM(COALESCE(llm_calls, 0)) AS llm_calls
             FROM crawl_tasks
             WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL :days DAY)
+              AND project_id = :pid
             GROUP BY DATE(created_at)
             ORDER BY day ASC
             """
         )
         with engine.connect() as conn:
-            rows = conn.execute(sql, {"days": int(days)}).mappings().all()
+            rows = conn.execute(sql, {"days": int(days), "pid": project_id}).mappings().all()
         return [dict(r) for r in rows]
 
     try:
@@ -135,15 +167,16 @@ async def get_timeseries(days: int = 14):
             }
             for r in rows
         ]
-        return {"series": series}
+        return {"series": series, "project_id": project_id}
     except Exception as e:
         logger.warning(f"monitor timeseries failed: {e}")
-        return {"series": []}
+        return {"series": [], "project_id": project_id}
 
 
 @router.get("/graph")
-async def get_crawl_graph():
+async def get_crawl_graph(request: Request):
     """爬取路径图谱：域名级聚合图 + 最近页面级父子链接图（ECharts graph）。"""
+    project_id = _scope(request)
     def _query():
         from urllib.parse import urlparse
 
@@ -151,6 +184,7 @@ async def get_crawl_graph():
 
         rows = get_db().list(
             "crawled_data",
+            filters={"project_id": project_id},
             order_by="created_at",
             descending=False,
             limit=2000,
@@ -212,13 +246,14 @@ async def get_crawl_graph():
 
 
 @router.get("/cost")
-async def get_cost():
+async def get_cost(request: Request):
     """token 用量与成本估算（数据来自 agent_runs 落库的 usage）。"""
+    project_id = _scope(request)
     def _query():
         from nia.storage.database import get_db
 
         runs = get_db().list(
-            "agent_runs", order_by="created_at", limit=100,
+            "agent_runs", filters={"project_id": project_id}, order_by="created_at", limit=100,
             columns=("run_id", "goal", "created_at", "extra"),
         )
         runs.reverse()  # 最新在前
@@ -263,16 +298,20 @@ async def get_cost():
 
 
 @router.get("/changes")
-async def get_changes(limit: int = Query(50, ge=1, le=200)):
+async def get_changes(request: Request, limit: int = Query(50, ge=1, le=200)):
     """站点变更列表（data_versions，定时采集/重复爬取时内容哈希比对产生）。"""
+    project_id = _scope(request)
     def _query():
         from nia.storage.database import get_db
 
         db = get_db()
-        rows = db.list("data_versions", order_by="created_at", limit=limit)
+        rows = db.list(
+            "data_versions", filters={"project_id": project_id},
+            order_by="created_at", limit=limit,
+        )
         out = []
         for r in rows:
-            doc = db.get("crawled_data", id=r["crawled_data_id"]) or {}
+            doc = db.get("crawled_data", id=r["crawled_data_id"], project_id=project_id) or {}
             out.append({
                 "id": r["id"],
                 "url": doc.get("url", ""),
@@ -293,11 +332,12 @@ async def get_changes(limit: int = Query(50, ge=1, le=200)):
 
 
 @router.get("/heatmap")
-async def get_activity_heatmap(days: int = Query(84, ge=7, le=366)):
+async def get_activity_heatmap(request: Request, days: int = Query(84, ge=7, le=366)):
     """按天聚合的采集活跃度热力图（定时采集页可视化）。
 
     返回窗口内每一天的：站点变更数（data_versions）与爬取任务数（crawl_tasks）。
     """
+    project_id = _scope(request)
     def _query() -> list[dict]:
         from datetime import date, timedelta
 
@@ -313,11 +353,13 @@ async def get_activity_heatmap(days: int = Query(84, ge=7, le=366)):
             ver_rows = conn.execute(
                 select(func.date(vt.c.created_at).label("day"), func.count().label("n"))
                 .where(vt.c.created_at >= start)
+                .where(vt.c.project_id == project_id)
                 .group_by(text("day"))
             ).all()
             task_rows = conn.execute(
                 select(func.date(tt.c.created_at).label("day"), func.count().label("n"))
                 .where(tt.c.created_at >= start)
+                .where(tt.c.project_id == project_id)
                 .group_by(text("day"))
             ).all()
         ver_map = {str(r.day): int(r.n) for r in ver_rows}

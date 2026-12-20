@@ -33,12 +33,13 @@ class BaseVectorStore(ABC):
         embeddings: list[list[float]],
         url: str = "",
         title: str = "",
+        project_id: str = "default",
     ) -> None:
         ...
 
     @abstractmethod
     def similarity_search(
-        self, query_embedding: list[float], top_k: int = 5
+        self, query_embedding: list[float], top_k: int = 5, project_id: str | None = None
     ) -> list[dict]:
         ...
 
@@ -99,6 +100,7 @@ class QdrantVectorStore(BaseVectorStore):
         embeddings: list[list[float]],
         url: str = "",
         title: str = "",
+        project_id: str = "default",
     ) -> None:
         from qdrant_client.models import PointStruct
 
@@ -115,6 +117,7 @@ class QdrantVectorStore(BaseVectorStore):
                         "chunk_index": idx,
                         "url": url,
                         "title": title,
+                        "project_id": project_id or "default",
                     },
                 )
             )
@@ -123,12 +126,18 @@ class QdrantVectorStore(BaseVectorStore):
             self._client.upsert(collection_name=self._collection, points=points)
 
     def similarity_search(
-        self, query_embedding: list[float], top_k: int = 5
+        self, query_embedding: list[float], top_k: int = 5, project_id: str | None = None
     ) -> list[dict]:
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+        query_filter = None
+        if project_id:
+            query_filter = Filter(must=[FieldCondition(key="project_id", match=MatchValue(value=project_id))])
         results = self._client.search(
             collection_name=self._collection,
             query_vector=query_embedding,
             limit=top_k,
+            query_filter=query_filter,
         )
         return [
             {
@@ -203,6 +212,7 @@ class FAISSVectorStore(BaseVectorStore):
         embeddings: list[list[float]],
         url: str = "",
         title: str = "",
+        project_id: str = "default",
     ) -> None:
         import faiss
 
@@ -236,6 +246,8 @@ class FAISSVectorStore(BaseVectorStore):
                     "chunk_index": idx,
                     "url": url,
                     "title": title,
+                    "project_id": project_id or "default",
+                    "chunk_total": len(chunks),
                 }
                 self._metadata.append(meta)
                 self._by_id[int(faiss_id)] = meta
@@ -246,7 +258,7 @@ class FAISSVectorStore(BaseVectorStore):
     # ── 检索 ─────────────────────────────────────────────────────
 
     def similarity_search(
-        self, query_embedding: list[float], top_k: int = 5
+        self, query_embedding: list[float], top_k: int = 5, project_id: str | None = None
     ) -> list[dict]:
         with self._lock:
             if self._index.ntotal == 0:
@@ -257,14 +269,19 @@ class FAISSVectorStore(BaseVectorStore):
             if norm > 0:
                 query_np = query_np / norm
 
-            k = min(top_k, self._index.ntotal)
-            distances, ids = self._index.search(query_np, k)
+            # 有项目过滤时多取候选，避免项目外文档挤占 top_k
+            search_k = min(self._index.ntotal, max(top_k * 8, 64) if project_id else top_k)
+            distances, ids = self._index.search(query_np, search_k)
 
             results = []
-            for i in range(k):
+            for i in range(search_k):
                 faiss_id = int(ids[0][i])
+                if faiss_id < 0:
+                    continue
                 meta = self._by_id.get(faiss_id)
                 if meta is None:
+                    continue
+                if project_id and (meta.get("project_id") or "default") != project_id:
                     continue
                 results.append(
                     {
@@ -274,8 +291,12 @@ class FAISSVectorStore(BaseVectorStore):
                         "similarity_score": float(distances[0][i]),
                         "url": meta.get("url", ""),
                         "title": meta.get("title", ""),
+                        "chunk_index": int(meta.get("chunk_index") or 0),
+                        "project_id": meta.get("project_id") or "default",
                     }
                 )
+                if len(results) >= top_k:
+                    break
             return results
 
     def delete_vectors(self, crawled_data_id: str) -> None:
@@ -422,13 +443,14 @@ class VectorStore:
         embeddings: list[list[float]],
         url: str = "",
         title: str = "",
+        project_id: str = "default",
     ) -> None:
-        self._store.add_vectors(crawled_data_id, chunks, embeddings, url, title)
+        self._store.add_vectors(crawled_data_id, chunks, embeddings, url, title, project_id)
 
     def similarity_search(
-        self, query_embedding: list[float], top_k: int = 5
+        self, query_embedding: list[float], top_k: int = 5, project_id: str | None = None
     ) -> list[dict]:
-        return self._store.similarity_search(query_embedding, top_k)
+        return self._store.similarity_search(query_embedding, top_k, project_id)
 
     def delete_vectors(self, crawled_data_id: str) -> None:
         self._store.delete_vectors(crawled_data_id)

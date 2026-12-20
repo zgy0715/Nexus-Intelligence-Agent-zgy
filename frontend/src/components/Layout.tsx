@@ -6,6 +6,7 @@
 
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { AnimatePresence, motion } from "motion/react";
+import { useEffect, useState } from "react";
 import {
   Bot,
   Globe,
@@ -16,9 +17,15 @@ import {
   Sparkles,
   CalendarClock,
   Home,
+  ListChecks,
+  Radar,
+  Menu,
+  X,
 } from "lucide-react";
 import { CommandPalette } from "./CommandPalette";
 import { ModelChip } from "./ModelChip";
+import { ServiceNotice } from "./ServiceNotice";
+import { ProjectSwitcher } from "./ProjectSwitcher";
 import { useStore, THEMES } from "../store";
 import { usePageTitle } from "@/hooks/usePageTitle";
 import { cn } from "@/lib/utils";
@@ -30,6 +37,8 @@ const PAGE_TITLES: Record<string, string> = {
   "/schedules": "定时采集",
   "/qa": "语义问答",
   "/data": "数据浏览",
+  "/tasks": "任务中心",
+  "/topics": "主题订阅",
   "/monitor": "任务监控",
   "/settings": "系统设置",
 };
@@ -48,6 +57,8 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/schedules", icon: CalendarClock, label: "定时采集" },
   { to: "/qa", icon: MessageSquare, label: "语义问答" },
   { to: "/data", icon: Database, label: "数据浏览" },
+  { to: "/tasks", icon: ListChecks, label: "任务中心" },
+  { to: "/topics", icon: Radar, label: "主题订阅" },
   { to: "/monitor", icon: Activity, label: "任务监控" },
   { to: "/settings", icon: Settings, label: "系统设置" },
 ];
@@ -84,9 +95,20 @@ function ThemeSwitcher() {
 
 export default function Layout() {
   const location = useLocation();
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  // 路由级标签页标题；旧 store 字段仅剩兼容持久化的用途，不再使用
-  usePageTitle(PAGE_TITLES[location.pathname]);
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileNavOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mobileNavOpen]);
+
+  // 路由级标签页标题；任务详情页归入"任务详情"
+  const title = location.pathname.startsWith("/tasks/") ? "任务详情" : PAGE_TITLES[location.pathname];
+  usePageTitle(title);
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background">
@@ -103,15 +125,28 @@ export default function Layout() {
             </span>
           </NavLink>
 
-          <div className="ml-auto flex items-center gap-2">
-            <ModelChip />
-            <ThemeSwitcher />
+          <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
+            <ProjectSwitcher />
+            <div className="hidden sm:block"><ModelChip /></div>
+            <div className="hidden xs:block sm:block">
+              <ThemeSwitcher />
+            </div>
+            <button
+              type="button"
+              aria-label={mobileNavOpen ? "关闭导航" : "打开导航"}
+              aria-expanded={mobileNavOpen}
+              onClick={() => setMobileNavOpen((v) => !v)}
+              className="flex h-9 w-9 items-center justify-center rounded-lg border border-border text-muted-foreground lg:hidden"
+            >
+              {mobileNavOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+            </button>
           </div>
         </div>
 
-        {/* 水平导航标签 */}
-        <nav className="mx-auto max-w-[1440px] px-4 lg:px-8">
-          <div className="-mb-px flex gap-1 overflow-x-auto no-scrollbar">
+        {/* 水平导航标签（桌面）/ 抽屉（窄屏） */}
+        <nav className="mx-auto hidden max-w-[1440px] px-4 lg:block lg:px-8">
+          {/* 保留滚动条：窄一些的桌面宽度下后几个标签仍可横向滚动发现 */}
+          <div className="-mb-px flex gap-1 overflow-x-auto pb-0.5">
             {NAV_ITEMS.map((item) => (
               <NavLink
                 key={item.to}
@@ -132,6 +167,30 @@ export default function Layout() {
             ))}
           </div>
         </nav>
+        {mobileNavOpen && (
+          <nav className="border-t border-border bg-card px-3 pb-3 pt-1 lg:hidden" aria-label="移动导航">
+            <div className="grid grid-cols-2 gap-1">
+              {NAV_ITEMS.map((item) => (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  end={item.end}
+                  onClick={() => setMobileNavOpen(false)}
+                  className={({ isActive }) =>
+                    cn(
+                      "flex min-h-11 items-center gap-2 rounded-lg px-3 text-sm transition-colors",
+                      isActive ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
+                    )
+                  }
+                >
+                  <item.icon size={16} className="shrink-0" />
+                  {item.label}
+                </NavLink>
+              ))}
+            </div>
+          </nav>
+        )}
+        <ServiceNotice />
       </header>
 
       <CommandPalette />

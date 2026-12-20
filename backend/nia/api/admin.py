@@ -33,23 +33,32 @@ async def reindex():
             order_by="created_at",
             descending=False,
             limit=5000,
-            columns=("id", "url", "title", "content"),
+            columns=("id", "url", "title", "content", "project_id"),
         )
+        db = get_db()
         docs = 0
         chunks = 0
+        failed = 0
+        from nia.utils.timeutil import utcnow
         for row in rows:
             content = row.get("content") or ""
             if not content:
                 continue
-            n = engine.index_data(
-                url=row.get("url", ""),
-                title=row.get("title", ""),
-                content=content,
-                crawled_data_id=str(row["id"]),
-            )
-            docs += 1
-            chunks += n
-        return {"documents": docs, "chunks": chunks}
+            try:
+                n = engine.index_data(
+                    url=row.get("url", ""),
+                    title=row.get("title", ""),
+                    content=content,
+                    crawled_data_id=str(row["id"]),
+                    project_id=row.get("project_id") or "default",
+                )
+                docs += 1
+                chunks += n
+                db.upsert("crawled_data", {"id": row["id"], "index_status": "indexed", "indexed_at": utcnow(), "index_error": None})
+            except Exception as e:
+                failed += 1
+                db.upsert("crawled_data", {"id": row["id"], "index_status": "failed", "index_error": str(e)[:500]})
+        return {"documents": docs, "chunks": chunks, "failed": failed}
 
     try:
         # shield：重建是重活，客户端断开（如请求超时）不应取消执行中的重建

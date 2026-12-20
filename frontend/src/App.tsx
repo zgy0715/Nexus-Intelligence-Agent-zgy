@@ -13,6 +13,10 @@ const QueryPage = lazy(() => import("./pages/QueryPage"));
 const DataPage = lazy(() => import("./pages/DataPage"));
 const MonitorPage = lazy(() => import("./pages/MonitorPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+const TasksPage = lazy(() => import("./pages/TasksPage"));
+const TaskDetailPage = lazy(() => import("./pages/TaskDetailPage"));
+const TopicsPage = lazy(() => import("./pages/TopicsPage"));
+const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
 
 function PageFallback() {
   return (
@@ -40,6 +44,7 @@ export default function App() {
           }
         />
         <Route element={<Layout />}>
+          <Route path="*" element={<Suspense fallback={<PageFallback />}><NotFoundPage /></Suspense>} />
           <Route
             path="/agent"
             element={
@@ -53,6 +58,22 @@ export default function App() {
             element={
               <Suspense fallback={<PageFallback />}>
                 <CrawlPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/tasks"
+            element={
+              <Suspense fallback={<PageFallback />}>
+                <TasksPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/tasks/:taskId"
+            element={
+              <Suspense fallback={<PageFallback />}>
+                <TaskDetailPage />
               </Suspense>
             }
           />
@@ -77,6 +98,14 @@ export default function App() {
             element={
               <Suspense fallback={<PageFallback />}>
                 <DataPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/topics"
+            element={
+              <Suspense fallback={<PageFallback />}>
+                <TopicsPage />
               </Suspense>
             }
           />

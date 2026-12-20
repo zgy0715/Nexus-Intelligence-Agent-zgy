@@ -43,12 +43,14 @@ function MetricCard({
   value,
   sub,
   tone,
+  unavailable,
 }: {
   icon: React.ElementType;
   label: string;
   value: string | number;
   sub?: string;
   tone?: "danger";
+  unavailable?: boolean;
 }) {
   return (
     <Card className="p-4">
@@ -56,9 +58,9 @@ function MetricCard({
         <div className="min-w-0">
           <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">{label}</p>
           <p className={`mt-1.5 text-2xl font-bold tabular-nums tracking-tight ${tone === "danger" ? "text-destructive" : "text-foreground"}`}>
-            {value}
+            {unavailable ? "—" : value}
           </p>
-          {sub && <p className="mt-1 truncate text-[11px] text-muted-foreground">{sub}</p>}
+          {(sub || unavailable) && <p className="mt-1 truncate text-[11px] text-muted-foreground">{unavailable ? "历史统计暂不可用" : sub}</p>}
         </div>
         <div className="rounded-lg bg-brand/10 p-2 text-brand">
           <Icon size={16} />
@@ -366,7 +368,10 @@ export default function MonitorPage() {
       if (e.key === "Escape") closeDashboard();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (prevThemeRef.current) applyTheme(prevThemeRef.current);
+    };
   }, [dashboard]);
 
   return (
@@ -389,6 +394,9 @@ export default function MonitorPage() {
       />
 
       {/* 告警横幅 */}
+      {(statsQuery.isError || stats?.degraded) && !alert && <p role="alert" className="mb-4 rounded-lg border border-amber-500/30 p-3 text-sm text-amber-700 dark:text-amber-400">
+        统计连接异常，当前历史指标不可用。请检查数据库后刷新。
+      </p>}
       {alert && (
         <div className="mb-6 flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-sm text-destructive">
           <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -406,30 +414,30 @@ export default function MonitorPage() {
       ) : (
         <>
           <div className="mb-4 grid grid-cols-2 gap-4 xl:grid-cols-4">
-            <MetricCard
+            <MetricCard unavailable={statsQuery.isError || stats?.degraded}
               icon={ListChecks}
               label="总任务数"
-              value={stats?.total_tasks ?? 0}
-              sub={`已完成 ${stats?.finished_tasks ?? 0}`}
+              value={stats?.degraded || statsQuery.isError ? "—" : stats?.total_tasks ?? 0}
+              sub={stats?.degraded || statsQuery.isError ? "历史统计暂不可用" : `已完成 ${stats?.finished_tasks ?? 0}`}
             />
-            <MetricCard
+            <MetricCard unavailable={statsQuery.isError || stats?.degraded}
               icon={TrendingUp}
               label="成功率"
               value={(stats?.total_tasks ?? 0) > 0 ? `${stats?.success_rate ?? 0}%` : "—"}
               sub={`阈值 ${80}% 以下告警`}
               tone={(stats?.total_tasks ?? 0) > 0 && (stats?.success_rate ?? 100) < 80 ? "danger" : undefined}
             />
-            <MetricCard
+            <MetricCard unavailable={statsQuery.isError || stats?.degraded}
               icon={Cpu}
               label="LLM 调用"
-              value={stats?.llm_calls ?? 0}
+              value={stats?.degraded || statsQuery.isError ? "—" : stats?.llm_calls ?? 0}
               sub={`平均 ${stats?.avg_llm_time_ms ?? 0}ms`}
             />
-            <MetricCard
+            <MetricCard unavailable={statsQuery.isError || stats?.degraded}
               icon={Coins}
               label="估算成本"
-              value={`¥${(cost?.estimated_cost ?? 0).toFixed(2)}`}
-              sub={`${(cost?.total.total_tokens ?? 0).toLocaleString()} tokens`}
+              value={stats?.degraded || statsQuery.isError ? "—" : `¥${(cost?.estimated_cost ?? 0).toFixed(2)}`}
+              sub={`${(cost?.total?.total_tokens ?? 0).toLocaleString()} tokens`}
             />
           </div>
           <div className="mb-6 flex flex-wrap gap-2 font-mono text-[11px] text-muted-foreground">
@@ -488,13 +496,13 @@ export default function MonitorPage() {
               ))}
             </div>
           </div>
-          {(graph?.[graphMode].nodes.length ?? 0) === 0 ? (
+          {(graph?.[graphMode]?.nodes?.length ?? 0) === 0 ? (
             <EmptyState icon={Waypoints} title="暂无图谱数据" description="整站爬取（跟随深度 > 0）或 Agent 运行后，这里会展示页面间的链接路径。" />
           ) : (
             <>
               <p className="mb-2 font-mono text-[11px] text-muted-foreground">
-                {graph?.[graphMode].nodes.length ?? 0} 节点 · {graph?.[graphMode].links.length ?? 0} 路径
-                {graphMode === "pages" && (graph?.pages.links.length ?? 0) === 0 && (
+                {graph?.[graphMode]?.nodes?.length ?? 0} 节点 · {graph?.[graphMode].links.length ?? 0} 路径
+                {graphMode === "pages" && (graph?.pages?.links?.length ?? 0) === 0 && (
                   <span className="ml-2 text-warning">暂无父子路径：以深度&gt;0 整站爬取或运行 Agent 后生成</span>
                 )}
               </p>
@@ -515,10 +523,10 @@ export default function MonitorPage() {
                 ¥{(cost?.estimated_cost ?? 0).toFixed(2)}
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
-                估算成本 · {(cost?.total.total_tokens ?? 0).toLocaleString()} tokens · {cost?.total.calls ?? 0} 次调用
+                估算成本 · {(cost?.total?.total_tokens ?? 0).toLocaleString()} tokens · {cost?.total?.calls ?? 0} 次调用
               </p>
               <p className="mt-1 text-[10px] text-muted-foreground/70">
-                单价 ¥{cost?.price_per_m.input ?? 2}/¥{cost?.price_per_m.output ?? 3} 每百万 token（输入/输出，.env 可调）
+                单价 ¥{cost?.price_per_m?.input ?? 2}/¥{cost?.price_per_m?.output ?? 3} 每百万 token（输入/输出，.env 可调）
               </p>
               {(cost?.runs ?? []).filter((r) => r.total_tokens > 0).length >= 2 && (
                 <Chart option={costDonutOption} className="mt-2 h-36 w-full" />
@@ -584,20 +592,24 @@ export default function MonitorPage() {
               </div>
             </div>
 
+            {(statsQuery.isError || stats?.degraded) && <p role="alert" className="mb-4 rounded-lg border border-amber-500/30 p-3 text-sm text-amber-400">
+              数据库连接异常，历史指标暂不可用，请恢复连接后刷新。
+            </p>}
+
             <div className="mb-4 grid grid-cols-2 gap-4 xl:grid-cols-4">
-              <MetricCard icon={ListChecks} label="总任务数" value={stats?.total_tasks ?? 0} sub={`已完成 ${stats?.finished_tasks ?? 0}`} />
-              <MetricCard
+              <MetricCard unavailable={statsQuery.isError || stats?.degraded} icon={ListChecks} label="总任务数" value={stats?.total_tasks ?? 0} sub={`已完成 ${stats?.finished_tasks ?? 0}`} />
+              <MetricCard unavailable={statsQuery.isError || stats?.degraded}
                 icon={TrendingUp}
                 label="成功率"
                 value={(stats?.total_tasks ?? 0) > 0 ? `${stats?.success_rate ?? 0}%` : "—"}
                 tone={(stats?.total_tasks ?? 0) > 0 && (stats?.success_rate ?? 100) < 80 ? "danger" : undefined}
               />
-              <MetricCard icon={Cpu} label="LLM 调用" value={stats?.llm_calls ?? 0} sub={`平均 ${stats?.avg_llm_time_ms ?? 0}ms`} />
-              <MetricCard
+              <MetricCard unavailable={statsQuery.isError || stats?.degraded} icon={Cpu} label="LLM 调用" value={stats?.llm_calls ?? 0} sub={`平均 ${stats?.avg_llm_time_ms ?? 0}ms`} />
+              <MetricCard unavailable={statsQuery.isError || stats?.degraded}
                 icon={Coins}
                 label="估算成本"
                 value={`¥${(cost?.estimated_cost ?? 0).toFixed(2)}`}
-                sub={`${(cost?.total.total_tokens ?? 0).toLocaleString()} tokens`}
+                sub={`${(cost?.total?.total_tokens ?? 0).toLocaleString()} tokens`}
               />
             </div>
 
@@ -625,7 +637,7 @@ export default function MonitorPage() {
                 <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-foreground">
                   <Waypoints className="h-4 w-4 text-brand" /> 爬取路径图谱
                 </h2>
-                {(graph?.[graphMode].nodes.length ?? 0) === 0 ? (
+                {(graph?.[graphMode]?.nodes?.length ?? 0) === 0 ? (
                   <EmptyState icon={Waypoints} title="暂无图谱数据" />
                 ) : (
                   <Chart option={graphOption} className="h-96 w-full" />

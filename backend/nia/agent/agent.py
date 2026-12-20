@@ -44,6 +44,7 @@ _REASON_TEXT = {
     "cancelled": "用户取消",
     "no_progress": "连续多步无新发现",
     "error": "运行出错",
+    "partial": "采集已结束，但部分页面保存或索引失败",
 }
 
 _TOOL_RESULT_LIMIT = 6000
@@ -290,6 +291,8 @@ class AutonomousCrawlAgent:
             st.status = "cancelled"
         elif st.status == "running":
             st.status = "budget_exhausted" if not st.budget_left() else "finished"
+        if st.status in ("finished", "budget_exhausted", "no_progress") and (st.storage_errors or st.index_errors):
+            st.status = "partial"
 
         reason = _REASON_TEXT.get(st.status, st.status)
         yield AgentEvent("progress", {

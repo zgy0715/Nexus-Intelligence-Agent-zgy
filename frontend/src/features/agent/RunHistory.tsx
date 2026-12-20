@@ -25,6 +25,7 @@ const STATUS_VARIANT: Record<string, string> = {
   no_progress: "text-amber-500 border-amber-500/30 bg-amber-500/10",
   error: "text-destructive border-destructive/30 bg-destructive/10",
   running: "text-blue-500 border-blue-500/30 bg-blue-500/10",
+  interrupted: "text-amber-600 border-amber-500/30 bg-amber-500/10",
 };
 
 function relativeTime(iso: string): string {

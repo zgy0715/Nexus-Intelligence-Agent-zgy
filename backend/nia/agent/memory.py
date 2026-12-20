@@ -52,7 +52,7 @@ class AgentMemory:
             try:
                 import redis.asyncio as aioredis
 
-                self._redis = aioredis.from_url(Config.REDIS_URL, decode_responses=True)
+                self._redis = aioredis.from_url(Config.REDIS_URL, decode_responses=True, protocol=2)
             except Exception as e:  # pragma: no cover - redis 缺失等环境问题
                 logger.debug(f"agent memory disabled: {e}")
                 self._disabled = True

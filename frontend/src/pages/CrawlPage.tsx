@@ -9,6 +9,7 @@ import { AnimatePresence, motion, type Variants } from "motion/react";
 import { toast } from "sonner";
 import { Globe, Play, Square, Link2, CheckCircle2, XCircle, Loader2 } from "lucide-react";
 import { api } from "@/api/client";
+import { SSE_RECONNECTING_MESSAGE } from "@/api/errors";
 import type { BatchEvent } from "@/types";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
@@ -18,6 +19,7 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { PageHeader } from "@/components/PageHeader";
 import { TopProgressBar } from "@/components/TopProgressBar";
 import { AnimatedNumber } from "@/components/AnimatedNumber";
+import { TaskLink } from "@/components/TaskLink";
 import { cn } from "@/lib/utils";
 
 interface PageRow {
@@ -26,12 +28,30 @@ interface PageRow {
   chars?: number;
   ok: boolean;
   error?: string;
+  stored?: boolean;
+  indexed?: boolean;
 }
 
 interface FindingRow {
   url: string;
   title?: string;
   data?: Record<string, unknown>;
+}
+
+type Outcome = "completed" | "partial" | "failed" | "cancelled";
+interface CrawlStats {
+  pages_crawled: number;
+  findings: number;
+  elapsed: number;
+  pages_stored?: number;
+  pages_indexed?: number;
+}
+const OUTCOME_LABEL: Record<Outcome, string> = {
+  completed: "爬取完成", partial: "部分完成，请检查提示", failed: "爬取未成功", cancelled: "已取消",
+};
+
+function newIdemKey(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
 const rowVariants: Variants = {
@@ -46,12 +66,27 @@ export default function CrawlPage() {
   const [maxPages, setMaxPages] = useState(20);
   const [sameDomain, setSameDomain] = useState(true);
   const [useJs, setUseJs] = useState(false);
+  const [schemaText, setSchemaText] = useState("");
+  const [schemaOpen, setSchemaOpen] = useState(false);
+  const idemKeyRef = useRef<string | null>(null);
 
   const [running, setRunning] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const startRef = useRef(false);
+  const outcomeRef = useRef<Outcome | null>(null);
+  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [error, setError] = useState("");
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const busy = running || starting;
+  const finish = (status: Outcome) => {
+    outcomeRef.current = status;
+    setOutcome(status);
+    setRunning(false);
+  };
   const [taskId, setTaskId] = useState<string | null>(null);
   const [pages, setPages] = useState<PageRow[]>([]);
   const [findings, setFindings] = useState<FindingRow[]>([]);
-  const [stats, setStats] = useState<{ pages_crawled: number; findings: number; elapsed: number } | null>(null);
+  const [stats, setStats] = useState<CrawlStats | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
   // SSE 回调里读 state 会拿到创建时的闭包快照，计数用 ref 兜底
   const pagesCountRef = useRef(0);
@@ -63,15 +98,21 @@ export default function CrawlPage() {
   }, [pages]);
 
   const handleEvent = (e: BatchEvent) => {
+    setError((prev) => prev === SSE_RECONNECTING_MESSAGE ? "" : prev);
     switch (e.event) {
       case "page":
         setPages((p) => [
           ...p,
-          { url: String(e.url), title: e.title as string, chars: e.chars as number, ok: true },
+          { url: String(e.url), title: e.title as string, chars: e.chars as number, ok: true, stored: e.stored as boolean | undefined, indexed: e.indexed as boolean | undefined },
         ]);
         break;
       case "page_error":
         setPages((p) => [...p, { url: String(e.url), ok: false, error: e.error as string }]);
+        break;
+      case "storage_error":
+      case "index_error":
+      case "extraction_error":
+        setWarnings((prev) => [...new Set([...prev, String(e.error || "部分处理失败，请检查系统设置")])]);
         break;
       case "finding":
         setFindings((f) => [
@@ -80,11 +121,15 @@ export default function CrawlPage() {
         ]);
         break;
       case "result": {
+        const completedPages = e.pages as PageRow[] | undefined;
+        if (Array.isArray(completedPages)) {
+          setPages((prev) => [...completedPages.map((page) => ({ ...page, ok: true })), ...prev.filter((page) => !page.ok)]);
+        }
         const rows = (e.findings as FindingRow[]) || [];
         if (rows.length > 0) {
           setFindings(rows.map((f) => ({ url: f.url, title: f.title, data: f.data })));
         }
-        setStats(e.stats as { pages_crawled: number; findings: number; elapsed: number });
+        setStats(e.stats as CrawlStats);
         break;
       }
       case "done":
@@ -92,34 +137,58 @@ export default function CrawlPage() {
           pages_crawled: (e.pages_crawled as number) ?? prev?.pages_crawled ?? pagesCountRef.current,
           findings: (e.findings as number) ?? prev?.findings ?? 0,
           elapsed: (e.elapsed as number) ?? prev?.elapsed ?? 0,
+          pages_stored: e.pages_stored as number | undefined,
+          pages_indexed: e.pages_indexed as number | undefined,
         }));
-        setRunning(false);
+        finish((e.status as Outcome) || ((e.pages_crawled as number) > 0 ? "completed" : "failed"));
         break;
       case "cancelled":
-        setRunning(false);
+        finish("cancelled");
         toast.info("爬取已取消");
         break;
       case "error":
-        setRunning(false);
+        finish("failed");
+        setError(String(e.error || "爬取失败"));
         toast.error("爬取出错", { description: e.error as string });
         break;
     }
   };
 
   const handleStart = async () => {
+    if (startRef.current || running) return;
     const seedList = seeds
       .split("\n")
       .map((s) => s.trim())
       .filter(Boolean);
     if (seedList.length === 0) return toast.error("请至少填写一个 URL");
-    if (!Number.isFinite(maxPages) || maxPages < 1) return toast.error("最大页数需要是 ≥1 的整数");
-    if (!Number.isFinite(maxDepth) || maxDepth < 0) return toast.error("跟随深度需要是 ≥0 的整数");
+    if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 500) return toast.error("最大页数需要是 1–500 的整数");
+    if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > 5) return toast.error("跟随深度需要是 0–5 的整数");
+    let schema: { name: string; type?: string; required?: boolean; description?: string; example?: string }[] = [];
+    if (schemaText.trim()) {
+      try {
+        const parsed = JSON.parse(schemaText);
+        if (!Array.isArray(parsed) || parsed.some((f) => !f || typeof f !== "object" || !String((f as { name?: unknown }).name || "").trim())) {
+          throw new Error("Schema 必须是字段数组，每项包含 name");
+        }
+        schema = parsed;
+      } catch (e) {
+        return toast.error("字段 Schema 无效", { description: e instanceof Error ? e.message : String(e) });
+      }
+    }
 
+    cleanupRef.current?.();
     setPages([]);
     setFindings([]);
     setStats(null);
+    setError("");
+    setWarnings([]);
+    outcomeRef.current = null;
+    setOutcome(null);
+    startRef.current = true;
+    setStarting(true);
 
     try {
+      if (!idemKeyRef.current) idemKeyRef.current = newIdemKey();
       const { task_id } = await api.batchCrawl({
         seeds: seedList,
         instruction: instruction.trim(),
@@ -127,24 +196,34 @@ export default function CrawlPage() {
         max_depth: maxDepth,
         max_pages: maxPages,
         same_domain_only: sameDomain,
-      });
+        schema,
+      }, idemKeyRef.current);
+      idemKeyRef.current = null;
       setTaskId(task_id);
       setRunning(true);
       cleanupRef.current = api.subscribeBatch(
         task_id,
         handleEvent,
         () => {
-          setRunning(false);
-          toast.success("爬取完成");
+          if (outcomeRef.current === "completed") toast.success("爬取完成");
+          else if (outcomeRef.current === "partial") toast.warning("部分完成，请检查保存与索引提示");
+          else if (!outcomeRef.current) {
+            setError("连接已结束，但没有收到最终状态，请重新检查任务");
+            finish("failed");
+          }
         },
         (err) => {
-          setRunning(false);
-          toast.error(err);
+          setError(err);
+          if (err !== SSE_RECONNECTING_MESSAGE) finish("failed");
         },
       );
     } catch (e) {
       setRunning(false);
+      setError(e instanceof Error ? e.message : String(e));
       toast.error("启动失败", { description: e instanceof Error ? e.message : String(e) });
+    } finally {
+      startRef.current = false;
+      setStarting(false);
     }
   };
 
@@ -158,7 +237,7 @@ export default function CrawlPage() {
     }
   };
 
-  const started = running || pages.length > 0 || findings.length > 0 || !!stats;
+  const started = running || pages.length > 0 || findings.length > 0 || !!stats || !!outcome;
 
   const optionChip = (active: boolean) =>
     cn(
@@ -177,6 +256,10 @@ export default function CrawlPage() {
         subtitle="并发抓取多个 URL 或按深度跟随链接，可选 AI 结构化提取"
       />
 
+      {error && <p role="alert" className="mb-4 rounded-lg border border-destructive/30 p-3 text-sm text-destructive">{error}</p>}
+      {warnings.length > 0 && <div role="status" className="mb-4 rounded-lg border border-amber-500/30 p-3 text-sm text-amber-700 dark:text-amber-400">
+        {warnings.map((warning) => <p key={warning}>{warning}</p>)}
+      </div>}
       {/* 指令台 */}
       <AnimatePresence initial={false}>
         {!started && (
@@ -199,7 +282,7 @@ export default function CrawlPage() {
                   onChange={(e) => setSeeds(e.target.value)}
                   placeholder={"https://www.anthropic.com\nhttps://www.anthropic.com/news"}
                   className="min-h-[96px] border-0 bg-transparent px-0 font-mono text-xs focus-visible:ring-0"
-                  disabled={running}
+                  disabled={busy}
                 />
                 <div className="mt-4 rounded-xl border border-border bg-secondary/30 p-4">
                   <label className="mb-2 block text-xs font-medium text-muted-foreground">
@@ -210,31 +293,49 @@ export default function CrawlPage() {
                     onChange={(e) => setInstruction(e.target.value)}
                     placeholder="留空只抓正文，如：标题、日期、要点"
                     className="h-9 border-border/60 bg-card/60"
-                    disabled={running}
+                    disabled={busy}
                   />
                   <div className="mt-4 flex flex-wrap items-center gap-2.5">
                     <label className="flex items-center gap-1.5 rounded-lg border border-border bg-secondary/40 px-2.5 py-1.5 text-xs text-muted-foreground">
                       深度
-                      <Input type="number" min={0} max={5} value={maxDepth} onChange={(e) => setMaxDepth(Number(e.target.value))} className="h-6 w-14 border-0 bg-transparent px-1 text-center font-mono focus-visible:ring-0" disabled={running} />
+                      <Input type="number" min={0} max={5} value={maxDepth} onChange={(e) => setMaxDepth(Number(e.target.value))} className="h-6 w-14 border-0 bg-transparent px-1 text-center font-mono focus-visible:ring-0" disabled={busy} />
                     </label>
                     <label className="flex items-center gap-1.5 rounded-lg border border-border bg-secondary/40 px-2.5 py-1.5 text-xs text-muted-foreground">
                       页数
-                      <Input type="number" min={1} max={100} value={maxPages} onChange={(e) => setMaxPages(Number(e.target.value))} className="h-6 w-14 border-0 bg-transparent px-1 text-center font-mono focus-visible:ring-0" disabled={running} />
+                      <Input type="number" min={1} max={500} value={maxPages} onChange={(e) => setMaxPages(Number(e.target.value))} className="h-6 w-14 border-0 bg-transparent px-1 text-center font-mono focus-visible:ring-0" disabled={busy} />
                     </label>
-                    <button type="button" role="switch" aria-checked={sameDomain} disabled={running} onClick={() => setSameDomain((v) => !v)} className={optionChip(sameDomain)}>
+                    <button type="button" role="switch" aria-checked={sameDomain} disabled={busy} onClick={() => setSameDomain((v) => !v)} className={optionChip(sameDomain)}>
                       仅同域
                     </button>
-                    <button type="button" role="switch" aria-checked={useJs} disabled={running} onClick={() => setUseJs((v) => !v)} className={optionChip(useJs)}>
+                    <button type="button" role="switch" aria-checked={useJs} disabled={busy} onClick={() => setUseJs((v) => !v)} className={optionChip(useJs)}>
                       JS 渲染
                     </button>
+                    <button type="button" aria-expanded={schemaOpen} disabled={busy} onClick={() => setSchemaOpen((v) => !v)} className={optionChip(schemaOpen || !!schemaText.trim())}>
+                      字段 Schema{schemaText.trim() ? " ✓" : ""}
+                    </button>
                   </div>
+                  {schemaOpen && (
+                    <div className="mt-3 rounded-lg border border-border bg-card/50 p-2.5">
+                      <p className="mb-1.5 text-[11px] text-muted-foreground">
+                        可选：JSON 字段数组，每项 {"{name, type, required, description, example}"}；填写后提取会做类型校验并保存字段级证据
+                      </p>
+                      <Textarea
+                        value={schemaText}
+                        onChange={(e) => setSchemaText(e.target.value)}
+                        placeholder={'[{"name":"title","type":"string","required":true,"description":"标题"}]'}
+                        className="min-h-[72px] font-mono text-[11px]"
+                        disabled={busy}
+                        aria-label="字段Schema JSON"
+                      />
+                    </div>
+                  )}
                 </div>
                 <Button
                   size="lg"
                   className="glow-cta mt-6 h-12 w-full text-base"
                   onClick={handleStart}
-                  loading={running}
-                  disabled={!seeds.trim()}
+                  loading={busy}
+                  disabled={busy || !seeds.trim()}
                 >
                   <Play className="h-4 w-4" /> 开始爬取
                 </Button>
@@ -255,7 +356,7 @@ export default function CrawlPage() {
             className="space-y-4"
           >
             <Card className="overflow-hidden">
-              <TopProgressBar running={running} done={!running && !!stats} />
+              <TopProgressBar running={running} done={outcome === "completed"} />
               <div className="flex flex-wrap items-center gap-x-6 gap-y-2 px-5 py-3.5">
                 {running ? (
                   <span className="flex items-center gap-2 text-sm text-foreground">
@@ -263,28 +364,37 @@ export default function CrawlPage() {
                   </span>
                 ) : (
                   <span className="flex items-center gap-2 text-sm font-medium text-foreground">
-                    <CheckCircle2 className="h-4 w-4 text-success" /> 爬取完成
+                    {outcome === "completed" ? <CheckCircle2 className="h-4 w-4 text-success" /> : <XCircle className="h-4 w-4 text-amber-600" />} {outcome ? OUTCOME_LABEL[outcome] : "已结束"}
                   </span>
                 )}
                 <span className="text-sm text-muted-foreground">
-                  已抓 <AnimatedNumber value={pages.filter((p) => p.ok).length} className="font-semibold tabular-nums text-foreground" /> 页
+                  已抓 <AnimatedNumber value={stats?.pages_crawled ?? pages.filter((p) => p.ok).length} className="font-semibold tabular-nums text-foreground" /> 页
                 </span>
                 <span className="text-sm text-muted-foreground">
                   发现 <AnimatedNumber value={findings.length} className="font-semibold tabular-nums text-foreground" /> 条
                 </span>
+                {stats?.pages_stored !== undefined && <span className="text-sm text-muted-foreground">已保存 {stats.pages_stored} 页 · 已索引 {stats.pages_indexed ?? 0} 页</span>}
                 {stats && (
                   <span className="text-sm text-muted-foreground">
                     耗时 <span className="font-semibold tabular-nums text-foreground">{stats.elapsed}s</span>
                   </span>
                 )}
-                <div className="ml-auto flex gap-2">
+                <div className="ml-auto flex items-center gap-2">
+                  {taskId && (
+                    <TaskLink
+                      id={taskId}
+                      className="text-xs font-medium text-brand underline-offset-2 hover:underline"
+                    >
+                      任务详情
+                    </TaskLink>
+                  )}
                   {running && (
                     <Button variant="outline" size="sm" onClick={handleStop}>
                       <Square className="h-3.5 w-3.5" /> 停止
                     </Button>
                   )}
                   {!running && (
-                    <Button variant="outline" size="sm" onClick={() => { setPages([]); setFindings([]); setStats(null); }}>
+                    <Button variant="outline" size="sm" onClick={() => { cleanupRef.current?.(); setPages([]); setFindings([]); setStats(null); setOutcome(null); outcomeRef.current = null; setError(""); setWarnings([]); }}>
                       新任务
                     </Button>
                   )}
@@ -316,6 +426,8 @@ export default function CrawlPage() {
                         <div className="min-w-0 flex-1">
                           <p className="truncate text-[13px] font-medium text-foreground">{p.title || p.url}</p>
                           <p className="truncate font-mono text-[11px] text-muted-foreground">{p.url}</p>
+                          {p.stored === false && <p className="text-xs text-destructive">抓取成功，但未保存</p>}
+                          {p.stored && p.indexed === false && <p className="text-xs text-amber-600">正文已保存，检索索引未就绪</p>}
                           {p.error && <p className="truncate text-[11px] text-destructive">{p.error}</p>}
                         </div>
                         {p.ok && p.chars != null && (

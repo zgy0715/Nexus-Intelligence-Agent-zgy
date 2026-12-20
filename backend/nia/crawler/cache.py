@@ -46,7 +46,7 @@ class ExtractCache:
         if self._redis is None:
             try:
                 import redis.asyncio as aioredis
-                self._redis = aioredis.from_url(Config.REDIS_URL, decode_responses=True)
+                self._redis = aioredis.from_url(Config.REDIS_URL, decode_responses=True, protocol=2)
             except Exception as e:
                 logger.warning(f"ExtractCache disabled (redis unavailable): {e}")
                 self._disabled = True

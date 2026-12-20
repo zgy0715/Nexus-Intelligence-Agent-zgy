@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import os
+import time
+import uuid
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
@@ -17,10 +19,13 @@ from nia.api.agent import router as agent_router
 from nia.api.crawl import router as crawl_router
 from nia.api.data import router as data_router
 from nia.api.monitor import router as monitor_router
+from nia.api.projects import router as projects_router
 from nia.api.query import router as query_router
 from nia.api.schedules import router as schedules_router
 from nia.api.schedules import scheduler_loop
 from nia.api.settings import router as settings_router
+from nia.api.tasks import router as tasks_router
+from nia.api.topics import router as topics_router
 from nia.utils.config import Config
 
 logging.basicConfig(
@@ -42,9 +47,30 @@ async def _init_storage() -> None:
         logger.warning(f"MySQL 初始化失败（服务仍会启动，但部分接口不可用）: {e}")
 
 
+async def _recover_runtime() -> None:
+    """启动恢复：标记上次进程遗留任务为中断，并重新排队待索引文档。"""
+    def _work():
+        try:
+            from nia.services.task_registry import mark_stale_running_interrupted
+            mark_stale_running_interrupted()
+        except Exception as e:
+            logger.warning("task registry recovery skipped: %s", e)
+        try:
+            from nia.services.indexing import get_index_service
+            get_index_service().recover_pending()
+        except Exception as e:
+            logger.warning("index recovery skipped: %s", e)
+
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, _work)
+    except Exception as e:
+        logger.warning("runtime recovery failed: %s", e)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await _init_storage()
+    await _recover_runtime()
     scheduler_task = asyncio.create_task(scheduler_loop())
     try:
         yield
@@ -86,7 +112,7 @@ async def lifespan(app: FastAPI):
             logger.debug(f"db close skipped: {e}")
 
 
-app = FastAPI(title="Nexus Intelligence Agent API", version="2.1.0", lifespan=lifespan)
+app = FastAPI(title="Nexus Intelligence Agent API", version="2.2.0", lifespan=lifespan)
 
 # CORS — 从环境变量读取允许的 origin 列表，生产环境必须配置
 # 注意：allow_credentials=True 时 allow_origins 不能为 ["*"]，详见 CORS 规范
@@ -123,6 +149,26 @@ async def api_token_guard(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def request_context_guard(request: Request, call_next):
+    """结构化请求日志：X-Request-ID 贯穿访问日志与错误日志。"""
+    rid = (request.headers.get("x-request-id") or uuid.uuid4().hex)[:32]
+    started = time.monotonic()
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("rid=%s %s %s failed", rid, request.method, request.url.path)
+        raise
+    response.headers["X-Request-ID"] = rid
+    if request.url.path.startswith("/api/"):
+        logger.info(
+            "rid=%s %s %s -> %s %.0fms",
+            rid, request.method, request.url.path, response.status_code,
+            (time.monotonic() - started) * 1000,
+        )
+    return response
+
+
 app.include_router(admin_router)
 app.include_router(agent_router)
 app.include_router(crawl_router)
@@ -131,6 +177,9 @@ app.include_router(data_router)
 app.include_router(monitor_router)
 app.include_router(schedules_router)
 app.include_router(settings_router)
+app.include_router(projects_router)
+app.include_router(tasks_router)
+app.include_router(topics_router)
 
 
 @app.get("/api/health")
@@ -159,7 +208,7 @@ async def readiness_check():
     def _ping_redis() -> bool:
         import redis as redis_lib
 
-        client = redis_lib.from_url(Config.REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
+        client = redis_lib.from_url(Config.REDIS_URL, socket_connect_timeout=2, socket_timeout=2, protocol=2)
         try:
             return bool(client.ping())
         finally:

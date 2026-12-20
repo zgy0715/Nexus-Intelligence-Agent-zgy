@@ -219,7 +219,7 @@ export default function LandingPage() {
         <motion.div style={{ y: heroY, opacity: heroOpacity }} className="relative z-10 flex max-w-3xl flex-col items-center text-center">
           <Reveal>
             <span className="inline-flex items-center gap-2 rounded-full border border-brand/30 bg-brand/10 px-3 py-1 font-mono text-[11px] tracking-wide text-brand">
-              私有化部署 · 数据 100% 本地
+              私有化部署 · 本地存储
             </span>
           </Reveal>
           <Reveal delay={0.08}>
@@ -233,7 +233,7 @@ export default function LandingPage() {
             <p className="mt-6 max-w-xl text-base leading-relaxed text-muted-foreground sm:text-lg">
               NIA 是一个运行在你自己电脑上的智能爬虫 + 情报分析系统：
               给一个目标，Agent 自主采集；抓到的每一页实时成为可问答的知识库。
-              数据全部本地，逻辑全部开源。
+              正文在本地存储；使用云端模型时，相关内容会发送给模型服务商。逻辑全部开源。
             </p>
           </Reveal>
           <Reveal delay={0.24} className="mt-9 flex flex-wrap items-center justify-center gap-3">

@@ -20,9 +20,8 @@ from nia.crawler.extractor import StructuredExtractor
 from nia.crawler.fetcher import AsyncFetcher
 from nia.crawler.frontier import URLFrontier
 from nia.crawler.html_cache import HtmlDiskCache
-from nia.crawler.models import CrawlConfig, FetchResult, Finding, PageContent
+from nia.crawler.models import CrawlConfig, FetchResult, Finding, PageContent, PagePersistenceResult, crawl_status
 from nia.crawler.parser import parse_html
-from nia.utils.config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -34,14 +33,15 @@ class CrawlEngine:
 
     def __init__(self, config: CrawlConfig | None = None):
         self._config = config or CrawlConfig()
-        self._html_cache = HtmlDiskCache() if Config.CRAWL_HTML_CACHE_TTL > 0 else None
+        self._html_cache = HtmlDiskCache(ttl=self._config.html_cache_ttl) if self._config.html_cache_ttl > 0 else None
 
     async def crawl(
         self,
         seeds: list[str],
         instruction: str = "",
         progress_cb: ProgressCb | None = None,
-        on_page: Callable[[PageContent], Awaitable[None]] | None = None,
+        on_page: Callable[[PageContent], Awaitable[PagePersistenceResult | None]] | None = None,
+        on_finding: Callable[[Finding], Awaitable[None]] | None = None,
     ) -> dict:
         """BFS 整站/批量抓取。instruction 非空时对每页做结构化提取。
 
@@ -58,6 +58,12 @@ class CrawlEngine:
         dup_count = 0
         page_errors = 0
         cache_hits = 0
+        pages_stored = 0
+        pages_indexed = 0
+        storage_errors = 0
+        index_errors = 0
+        index_pending = 0
+        extraction_errors = 0
         extraction_tasks: list[asyncio.Task] = []
 
         async def emit(event: str, **data):
@@ -65,15 +71,32 @@ class CrawlEngine:
                 await progress_cb({"event": event, **data})
 
         async def extract_and_emit(batch_pages: list[PageContent]) -> None:
-            nonlocal findings
+            nonlocal findings, extraction_errors, storage_errors
             try:
                 batch_findings = await extractor.extract_many(batch_pages, instruction)
-                for f in batch_findings:
-                    if f.data:
-                        findings.append(f)
-                        await emit("finding", url=f.url, title=f.title, fields=len(f.data), data=f.data)
             except Exception as e:
                 logger.warning("batch extraction failed: %s", e)
+                extraction_errors += len(batch_pages)
+                await emit("extraction_error", error="结构化提取失败，请检查模型配置后重试")
+                return
+            for f in batch_findings:
+                if not f.data:
+                    extraction_errors += 1
+                    await emit("extraction_error", url=f.url, error=f.summary or "模型未返回结构化数据")
+                    continue
+                findings.append(f)
+                if on_finding is not None:
+                    try:
+                        await on_finding(f)
+                    except Exception:
+                        logger.exception("finding persistence failed for %s", f.url)
+                        storage_errors += 1
+                        await emit("storage_error", url=f.url, error="结构化结果保存失败，请保留本次结果并检查数据库")
+                await emit(
+                    "finding", url=f.url, title=f.title, fields=len(f.data), data=f.data,
+                    evidence=getattr(f, "evidence", {}) or {},
+                    validation_errors=getattr(f, "validation_errors", []) or [],
+                )
 
         await emit("start", seeds=seeds, max_pages=cfg.max_pages, max_depth=cfg.max_depth)
 
@@ -81,7 +104,7 @@ class CrawlEngine:
             extractor = StructuredExtractor(cfg) if instruction else None
             try:
                 while frontier.has_next() and len(pages) < cfg.max_pages:
-                    batch = frontier.pop_batch(cfg.concurrency)
+                    batch = frontier.pop_batch(min(cfg.concurrency, cfg.max_pages - len(pages)))
                     if not batch:
                         break
 
@@ -105,7 +128,7 @@ class CrawlEngine:
                             else:
                                 to_fetch.append((url, depth))
                     else:
-                        to_fetch = list(batch)
+                        to_fetch = [(url, depth) for url, depth, _parent in batch]
                     if to_fetch:
                         fetch_results = await fetcher.fetch_many([u for u, _ in to_fetch])
                         for (url, _depth), fr in zip(to_fetch, fetch_results):
@@ -128,6 +151,10 @@ class CrawlEngine:
 
                         page = parse_html(fr.html, fr.final_url or url)
                         page.parent_url = parent_of.get(url, "")
+                        if not page.text.strip():
+                            page_errors += 1
+                            await emit("page_error", url=page.url, error="未提取到正文，请检查页面类型或尝试 JS 渲染")
+                            continue
 
                         # 正文去重：镜像页/分页参数变体不再重复提取与存储
                         digest = hashlib.sha1(page.text.encode("utf-8", "ignore")).hexdigest()
@@ -149,11 +176,31 @@ class CrawlEngine:
                         )
                         batch_pages.append(page)
 
+                        persistence = None
                         if on_page is not None:
                             try:
-                                await on_page(page)
-                            except Exception as e:
-                                logger.warning("on_page sink failed for %s: %s", page.url, e)
+                                persistence = await on_page(page)
+                            except Exception:
+                                logger.exception("on_page sink failed for %s", page.url)
+                                persistence = PagePersistenceResult(error="页面保存失败，请检查数据库")
+                            if persistence is not None:
+                                if persistence.stored:
+                                    pages_stored += 1
+                                    if persistence.indexed:
+                                        pages_indexed += 1
+                                    elif persistence.index_pending:
+                                        index_pending += 1
+                                    else:
+                                        index_errors += 1
+                                        await emit("index_error", url=page.url, error=persistence.error)
+                                else:
+                                    storage_errors += 1
+                                    await emit("storage_error", url=page.url, error=persistence.error)
+                        pages[-1].update(
+                            stored=persistence.stored if persistence else None,
+                            indexed=persistence.indexed if persistence else None,
+                            index_pending=persistence.index_pending if persistence else None,
+                        )
 
                         if depth < cfg.max_depth:
                             frontier.add_many(page.links, depth + 1, parent=page.url, anchors=page.anchors)
@@ -172,6 +219,9 @@ class CrawlEngine:
                             elapsed=round(fr.elapsed, 2),
                             visited=frontier.visited_count,
                             queued=frontier.queued_count,
+                            stored=persistence.stored if persistence else None,
+                            indexed=persistence.indexed if persistence else None,
+                            index_pending=persistence.index_pending if persistence else None,
                         )
 
                         if len(pages) >= cfg.max_pages:
@@ -181,10 +231,15 @@ class CrawlEngine:
                     if extractor and batch_pages:
                         extraction_tasks.append(asyncio.create_task(extract_and_emit(batch_pages)))
             finally:
-                if extractor:
-                    await extractor.aclose()
-                if extraction_tasks:
-                    await asyncio.gather(*extraction_tasks, return_exceptions=True)
+                try:
+                    if extraction_tasks:
+                        outcomes = await asyncio.gather(*extraction_tasks, return_exceptions=True)
+                        for outcome in outcomes:
+                            if isinstance(outcome, BaseException):
+                                raise outcome
+                finally:
+                    if extractor:
+                        await extractor.aclose()
 
         stats = {
             "pages_crawled": len(pages),
@@ -194,12 +249,20 @@ class CrawlEngine:
             "skipped": frontier.skipped,
             "cache_hits": cache_hits,
             "elapsed": round(time.monotonic() - start, 2),
+            "pages_stored": pages_stored,
+            "pages_indexed": pages_indexed,
+            "storage_errors": storage_errors,
+            "index_errors": index_errors,
+            "pages_index_pending": index_pending,
+            "extraction_errors": extraction_errors,
         }
-        await emit("done", **stats)
+        status = crawl_status(stats)
+        await emit("done", status=status, **stats)
         return {
             "pages": pages,
             "findings": [f.to_dict() for f in findings],
             "stats": stats,
+            "status": status,
         }
 
     async def crawl_urls(
@@ -207,7 +270,8 @@ class CrawlEngine:
         urls: list[str],
         instruction: str = "",
         progress_cb: ProgressCb | None = None,
-        on_page: Callable[[PageContent], Awaitable[None]] | None = None,
+        on_page: Callable[[PageContent], Awaitable[PagePersistenceResult | None]] | None = None,
+        on_finding: Callable[[Finding], Awaitable[None]] | None = None,
     ) -> dict:
         """批量并发抓取一组 URL（不跟随链接）。
 
@@ -222,4 +286,4 @@ class CrawlEngine:
             same_domain_only=False,
         )
         engine = CrawlEngine(cfg)
-        return await engine.crawl(urls, instruction, progress_cb, on_page)
+        return await engine.crawl(urls, instruction, progress_cb, on_page, on_finding)

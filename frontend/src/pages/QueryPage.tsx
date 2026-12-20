@@ -1,16 +1,32 @@
 /**
- * 语义问答 — 居中会话列 + 悬浮输入框（参考现代 AI 对话产品）。
- * 消费 POST /api/query/stream：来源引用先行，答案逐字渲染；
- * 支持停止生成 / 重新生成 / 多轮上下文。历史记录走 TanStack Query。
+ * 语义问答 — 会话隔离 + 仅知识库模式 + 段落级来源引用高亮。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { MessageSquare, RotateCcw, Send, Square, Trash2, Zap } from "lucide-react";
+import {
+  BookOpen,
+  Copy,
+  ExternalLink,
+  MessageSquare,
+  Plus,
+  RotateCcw,
+  Send,
+  Square,
+  Trash2,
+  Zap,
+} from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import { toast } from "sonner";
 import { api } from "@/api/client";
 import type { ChatMessage, Source } from "@/types";
+import {
+  mergeChatMessages,
+  useChatSession,
+  type RetrievalDebug,
+  type SessionMessage,
+} from "@/features/query/useChatSession";
+import { Dialog } from "@/components/Dialog";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { Skeleton } from "@/components/ui/Skeleton";
@@ -22,19 +38,11 @@ const EXAMPLE_QUESTIONS = [
   "有哪些和 AI 相关的信息？",
 ];
 
-/** 消息稳定 id：优先 crypto.randomUUID，不可用（非安全上下文等）时兜底时间戳+随机数。 */
-function newMessageId(): string {
-  try {
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-      return crypto.randomUUID();
-    }
-  } catch {
-    /* ignore */
-  }
-  return `${Date.now()}-${Math.random()}`;
+function newSessionId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `s-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-function SourceList({ sources }: { sources: Source[] }) {
+function SourceList({ sources, onOpen }: { sources: Source[]; onOpen: (s: Source) => void }) {
   if (!sources || sources.length === 0) return null;
   return (
     <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -42,22 +50,30 @@ function SourceList({ sources }: { sources: Source[] }) {
         <Zap className="h-3 w-3 text-brand" /> 来源
       </span>
       {sources.map((s, i) => (
-        <a
-          key={`${s.url}-${i}`}
-          href={s.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          title={s.content_snippet || s.title || s.url}
-          className="max-w-[260px] truncate rounded-full border border-border bg-secondary/60 px-2 py-0.5 text-[11px] text-muted-foreground transition hover:border-brand hover:text-foreground"
+        <span
+          key={`${s.crawled_data_id || s.url}-${s.chunk_index ?? i}`}
+          className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-secondary/60 pl-2 text-[11px] text-muted-foreground"
         >
-          [{i + 1}] {s.title || s.url}
-        </a>
+          <button
+            type="button"
+            onClick={() => onOpen(s)}
+            title={`${s.content_snippet || s.title || s.url}${s.score != null ? ` · 检索分数 ${(s.score * 100).toFixed(0)}%` : ""}`}
+            className="max-w-[220px] truncate py-0.5 text-left transition hover:text-foreground"
+          >
+            [{i + 1}] {s.title || s.url}
+            {s.chunk_index != null && s.chunk_index > 0 && (
+              <span className="ml-1 font-mono text-[9px] text-muted-foreground/80">段{s.chunk_index + 1}</span>
+            )}
+          </button>
+          <a href={s.url} target="_blank" rel="noreferrer" title="打开原网页" className="pr-2 hover:text-foreground">
+            <ExternalLink className="h-2.5 w-2.5" />
+          </a>
+        </span>
       ))}
     </div>
   );
 }
 
-/** 模型链路行：回答所用主力模型 */
 function ModelChain({ models }: { models: { answer?: string } | null }) {
   if (!models?.answer) return null;
   return (
@@ -67,15 +83,6 @@ function ModelChain({ models }: { models: { answer?: string } | null }) {
   );
 }
 
-/** 一次检索的调试信息（sources 事件 debug 字段） */
-export interface RetrievalDebug {
-  debug: Record<string, unknown>;
-  relevance: number;
-  count: number;
-}
-
-/** 检索链路可视化：查询改写 → 向量召回 → BM25 召回 → RRF 融合 → 重排 → 来源。
- *  后端在 sources 事件里本来就带了 debug 计数，这里把它变成可读的管道图 —— 混合检索的实证。 */
 function RetrievalPipeline({ data }: { data: RetrievalDebug }) {
   const num = (v: unknown) => (typeof v === "number" ? v : undefined);
   const rewrite = num(data.debug.rewrite);
@@ -107,11 +114,40 @@ function RetrievalPipeline({ data }: { data: RetrievalDebug }) {
           </span>
         </span>
       ))}
-      <span className="ml-1 rounded-full border border-border bg-secondary/50 px-1.5 py-px text-muted-foreground">
-        相关度 <span className="text-foreground/80">{(data.relevance * 100).toFixed(0)}%</span>
+      <span
+        title="检索相似度分数，仅表示召回匹配程度，不等同于答案正确概率"
+        className="ml-1 rounded-full border border-border bg-secondary/50 px-1.5 py-px text-muted-foreground"
+      >
+        检索分数 <span className="text-foreground/80">{(data.relevance * 100).toFixed(0)}%</span>
       </span>
     </div>
   );
+}
+
+function ModeBadge({ mode }: { mode?: SessionMessage["mode"] }) {
+  if (!mode) return null;
+  if (mode === "rag") {
+    return (
+      <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-px text-[10px] text-emerald-600 dark:text-emerald-400">
+        基于知识库（含来源）
+      </span>
+    );
+  }
+  if (mode === "insufficient") {
+    return (
+      <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-1.5 py-px text-[10px] text-amber-600 dark:text-amber-400">
+        知识库证据不足
+      </span>
+    );
+  }
+  if (mode === "chat") {
+    return (
+      <span className="rounded-full border border-border bg-secondary/50 px-1.5 py-px text-[10px] text-muted-foreground">
+        普通聊天（无知识库来源）
+      </span>
+    );
+  }
+  return null;
 }
 
 function MessageBlock({
@@ -120,13 +156,14 @@ function MessageBlock({
   models,
   retrieval,
   onRegenerate,
+  onOpenSource,
 }: {
-  msg: ChatMessage;
+  msg: SessionMessage;
   streaming?: boolean;
   models?: { answer?: string } | null;
-  /** 检索链路调试数据：仅最后一条 assistant 消息展示（内存态，刷新后消失） */
   retrieval?: RetrievalDebug | null;
   onRegenerate?: () => void;
+  onOpenSource: (s: Source) => void;
 }) {
   const isUser = msg.role === "user";
   if (isUser) {
@@ -138,23 +175,44 @@ function MessageBlock({
       </div>
     );
   }
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(msg.content);
+      toast.success("回答已复制");
+    } catch {
+      toast.error("复制失败：剪贴板不可用");
+    }
+  };
   return (
     <div className="group">
       <div className="markdown text-sm leading-relaxed">
-        <ReactMarkdown>{msg.content || "…"}</ReactMarkdown>
+        {msg.content ? <ReactMarkdown>{msg.content}</ReactMarkdown> : streaming ? "检索与生成中…" : null}
         {streaming && <span className="mr-0.5 inline-block h-4 w-2 animate-pulse bg-brand/70 align-middle" />}
       </div>
+      {msg.error && <p role="alert" className="mt-2 text-sm text-destructive">{msg.error}</p>}
+      {msg.notice && <p role="status" className="mt-2 text-xs text-amber-600">{msg.notice}</p>}
+      {msg.mode === "chat" && (
+        <p className="mt-2 text-xs text-amber-600">
+          未检索到知识库来源，此回答为模型的一般回答，请自行核实；可开启「仅基于知识库」避免无依据回答。
+        </p>
+      )}
       {retrieval && <RetrievalPipeline data={retrieval} />}
-      {msg.sources && msg.sources.length > 0 && <SourceList sources={msg.sources} />}
-      <div className="mt-2 flex items-center gap-2">
+      {msg.sources && msg.sources.length > 0 && <SourceList sources={msg.sources} onOpen={onOpenSource} />}
+      <div className="mt-2 flex flex-wrap items-center gap-2">
         {!streaming && <ModelChain models={models ?? null} />}
+        {!streaming && <ModeBadge mode={msg.mode} />}
         {!streaming && (msg.created_at || msg.timestamp) && (
           <span className="text-[10px] text-muted-foreground/70">{timeAgo(msg.created_at || msg.timestamp)}</span>
+        )}
+        {!streaming && msg.content && (
+          <button onClick={copy} className="flex items-center gap-1 text-[11px] text-muted-foreground transition hover:text-foreground">
+            <Copy className="h-3 w-3" /> 复制回答
+          </button>
         )}
         {!streaming && onRegenerate && (
           <button
             onClick={onRegenerate}
-            className="flex items-center gap-1 text-[11px] text-muted-foreground opacity-0 transition hover:text-foreground group-hover:opacity-100"
+            className="flex items-center gap-1 text-[11px] text-muted-foreground transition hover:text-foreground"
           >
             <RotateCcw className="h-3 w-3" /> 重新生成
           </button>
@@ -164,32 +222,85 @@ function MessageBlock({
   );
 }
 
+function SourceDialog({ source, onClose }: { source: Source | null; onClose: () => void }) {
+  const detailQuery = useQuery({
+    queryKey: ["source-detail", source?.crawled_data_id],
+    queryFn: () => api.getDataItem(source!.crawled_data_id!),
+    enabled: !!source?.crawled_data_id,
+  });
+  const doc = detailQuery.data;
+  const snippet = (source?.content_snippet || source?.snippet || "").trim();
+  const content = doc?.content || "";
+  const idx = snippet ? content.indexOf(snippet.slice(0, Math.min(60, snippet.length))) : -1;
+  const before = idx >= 0 ? content.slice(0, idx) : content.slice(0, 600);
+  const hit = idx >= 0 ? content.slice(idx, idx + snippet.length) : (snippet || content.slice(600, 900));
+  const after = idx >= 0 ? content.slice(idx + snippet.length) : content.slice(900);
+  return (
+    <Dialog open={!!source} onClose={onClose} title={source?.title || source?.url || "来源原文"}>
+      <div className="space-y-3 text-sm">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <span>段落 #{((source?.chunk_index ?? 0) + 1)}</span>
+          {source?.score != null && <span>检索分数 {(source.score * 100).toFixed(0)}%</span>}
+          <a href={source?.url} target="_blank" rel="noreferrer" className="text-brand hover:underline">
+            打开原网页
+          </a>
+        </div>
+        {detailQuery.isLoading && <Skeleton className="h-32 w-full" />}
+        {detailQuery.isError && <p className="text-destructive">无法加载原文，仅显示引用片段：</p>}
+        {detailQuery.isLoading ? null : idx >= 0 ? (
+          <div className="max-h-[50vh] overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-secondary/30 p-3 text-xs leading-relaxed text-foreground/85">
+            {before}
+            <mark className="rounded bg-amber-300/70 px-0.5 text-foreground dark:bg-amber-500/40">{hit}</mark>
+            {after}
+          </div>
+        ) : (
+          <div className="max-h-[50vh] space-y-2 overflow-auto">
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2 text-xs">
+              <p className="mb-1 font-medium text-amber-700 dark:text-amber-400">引用片段（问答实际使用的证据）</p>
+              <p className="whitespace-pre-wrap">{hit || "（无片段）"}</p>
+            </div>
+            <div className="whitespace-pre-wrap rounded-lg border border-border bg-secondary/30 p-3 text-xs text-muted-foreground">
+              {content.slice(0, 2000) || "（无正文）"}
+            </div>
+          </div>
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
 export default function QueryPage() {
   const [input, setInput] = useState("");
-  const [streaming, setStreaming] = useState(false);
-  const [pending, setPending] = useState<ChatMessage | null>(null);
-  const [pendingModels, setPendingModels] = useState<{ answer?: string } | null>(null);
-  /** 刚发出、还没出现在后端历史里的用户消息（带稳定 id）；历史 refetch 落地后清除 */
-  const [pendingUserMsg, setPendingUserMsg] = useState<ChatMessage | null>(null);
-  /** 最近一次检索的链路数据（sources 事件携带；仅内存态，用于检索链路可视化） */
-  const [lastRetrieval, setLastRetrieval] = useState<RetrievalDebug | null>(null);
+  const [clearOpen, setClearOpen] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [knowledgeOnly, setKnowledgeOnly] = useState(false);
+  const [sessionId, setSessionId] = useState<string>(() => newSessionId());
+  const [sourceView, setSourceView] = useState<Source | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
-  const abortRef = useRef<(() => void) | null>(null);
   const queryClient = useQueryClient();
+  const session = useChatSession(
+    () => {
+      queryClient.invalidateQueries({ queryKey: ["chat-history"] });
+      queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+    },
+    { sessionId, knowledgeOnly },
+  );
+  const { streaming } = session;
 
-  const historyQuery = useQuery({
-    queryKey: ["chat-history"],
-    queryFn: () => api.getQueryHistory(50),
+  const sessionsQuery = useQuery({
+    queryKey: ["chat-sessions"],
+    queryFn: () => api.getQuerySessions(),
   });
-  // 用 useMemo 保证引用稳定（data 未就绪时也返回同一个空数组），供下方 decoratedHistory 依赖
+  const historyQuery = useQuery({
+    queryKey: ["chat-history", sessionId],
+    queryFn: () => api.getQueryHistory(50, sessionId),
+  });
   const history = useMemo<ChatMessage[]>(() => historyQuery.data?.history ?? [], [historyQuery.data]);
 
-  /** 给历史消息补齐稳定 id；assistant 消息挂上产生它的问题（取其前面最近一条 user 消息），
-   * 这样刷新后“重新生成”依然可用，不再依赖 lastQuestion 字符串匹配。 */
   const decoratedHistory: ChatMessage[] = useMemo(() => {
     let currentQuestion = "";
     return history.map((m) => {
-      const base: ChatMessage = { ...m, id: m.id ?? newMessageId() };
+      const base: ChatMessage = { ...m, id: m.id ?? `history-${m.role}-${m.created_at ?? m.timestamp}-${m.content}` };
       if (base.role === "user") {
         currentQuestion = base.content;
         return base;
@@ -198,114 +309,89 @@ export default function QueryPage() {
     });
   }, [history]);
 
-  useEffect(() => () => abortRef.current?.(), []);
-
-  // 历史数据更新（发送完成后的 refetch 落地）时，移除临时的“刚发出”用户消息
-  const historyUpdatedAt = historyQuery.dataUpdatedAt;
-  useEffect(() => {
-    setPendingUserMsg(null);
-  }, [historyUpdatedAt]);
-
+  const messages = mergeChatMessages(decoratedHistory, session.messages);
+  const lastContent = session.messages.at(-1)?.content;
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [history.length, pending?.content]);
+  }, [messages.length, lastContent]);
 
-  const doSend = useCallback(
-    (text?: string) => {
-      const question = (text ?? input).trim();
-      if (!question || streaming) return;
-      setInput("");
-      setPendingUserMsg({ id: newMessageId(), role: "user", content: question });
-      setStreaming(true);
-      setPending({ id: newMessageId(), role: "assistant", content: "", question });
-      setPendingModels(null);
-      setLastRetrieval(null);
-
-      let finished = false;
-      const finish = () => {
-        if (finished) return;
-        finished = true;
-        setPending((p) => {
-          if (p) {
-            queryClient.invalidateQueries({ queryKey: ["chat-history"] });
-          }
-          return null;
-        });
-        setStreaming(false);
-        abortRef.current = null;
-      };
-
-      const cancel = api.streamQuery(
-        question,
-        (e) => {
-          if (e.type === "sources") {
-            setPending((p) => (p ? { ...p, sources: e.sources } : p));
-            setPendingModels(e.models ?? null);
-            setLastRetrieval({ debug: e.debug ?? {}, relevance: e.relevance, count: e.sources.length });
-          } else if (e.type === "delta") {
-            setPending((p) => (p ? { ...p, content: p.content + e.text } : p));
-          } else if (e.type === "done") {
-            finish();
-          } else if (e.type === "error") {
-            setPending((p) =>
-              p ? { ...p, content: p.content || `（出错：${e.message}）` } : p,
-            );
-            finish();
-          }
-        },
-      );
-      abortRef.current = cancel;
-    },
-    [input, streaming, queryClient],
-  );
-
-  const finishStream = () => {
-    setPending((p) => {
-      if (p && p.content.trim()) {
-        queryClient.invalidateQueries({ queryKey: ["chat-history"] });
-      }
-      return null;
-    });
-    setStreaming(false);
-    abortRef.current = null;
+  const doSend = (text?: string) => {
+    if (session.send(text ?? input)) setInput("");
   };
 
-  const handleStop = () => {
-    abortRef.current?.();
-    finishStream();
+  const startNewSession = () => {
+    if (streaming) return;
+    session.clear();
+    setSessionId(newSessionId());
+  };
+
+  const switchSession = (id: string) => {
+    if (streaming || id === sessionId) return;
+    session.clear();
+    setSessionId(id);
   };
 
   const handleClear = async () => {
+    setClearing(true);
     try {
-      await api.clearChatHistory();
+      await api.clearChatHistory(sessionId);
+      session.clear();
+      setClearOpen(false);
       queryClient.invalidateQueries({ queryKey: ["chat-history"] });
-      toast.success("聊天记录已清空");
+      queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      toast.success("当前会话已清空");
     } catch {
-      toast.error("清空失败");
+      toast.error("清空失败，聊天记录已保留");
+    } finally {
+      setClearing(false);
     }
   };
 
-  const showExamples = history.length === 0 && !pending;
+  const showExamples = messages.length === 0;
+  const sessions = sessionsQuery.data?.sessions ?? [];
 
   return (
     <div className="flex h-full flex-col">
-      {/*  slim 标题栏 */}
       <div className="shrink-0 border-b border-border/60">
-        <div className="mx-auto flex max-w-3xl items-center gap-2.5 px-4 py-3">
+        <div className="mx-auto flex max-w-3xl flex-wrap items-center gap-2 px-4 py-2.5">
           <MessageSquare className="h-4 w-4 text-brand" />
           <h1 className="text-sm font-semibold text-foreground">语义问答</h1>
-          <span className="hidden text-xs text-muted-foreground sm:inline">
-            混合检索 · 多轮上下文 · 流式输出
+          <span className="hidden text-xs text-muted-foreground md:inline">
+            当前项目内检索 · 会话隔离
           </span>
-          {history.length > 0 && (
-            <Button variant="ghost" size="sm" className="ml-auto" onClick={handleClear}>
-              <Trash2 size={14} /> 清空
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            <select
+              aria-label="切换会话"
+              value={sessionId}
+              onChange={(e) => switchSession(e.target.value)}
+              disabled={streaming}
+              className="h-8 max-w-[160px] rounded-lg border border-border bg-card px-2 text-xs text-foreground"
+            >
+              <option value={sessionId}>当前会话</option>
+              {sessions.filter((s) => s.session_id !== sessionId).map((s) => (
+                <option key={s.session_id} value={s.session_id}>
+                  {(s.title || "未命名会话").slice(0, 20)}
+                </option>
+              ))}
+            </select>
+            <Button variant="outline" size="sm" onClick={startNewSession} disabled={streaming} title="开启独立会话">
+              <Plus className="h-3.5 w-3.5" /> 新会话
             </Button>
-          )}
+            {messages.length > 0 && (
+              <Button variant="ghost" size="sm" onClick={() => setClearOpen(true)} disabled={streaming}>
+                <Trash2 className="h-3.5 w-3.5" /> 清空
+              </Button>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* 会话列 */}
+      {historyQuery.isError && (
+        <div role="alert" className="mx-auto w-full max-w-3xl px-4 pt-3 text-sm text-destructive">
+          聊天历史加载失败，当前会话仍可继续。
+          <button className="ml-2 underline" onClick={() => historyQuery.refetch()}>重试</button>
+        </div>
+      )}
       <div className="flex-1 overflow-y-auto">
         <div className="mx-auto max-w-3xl space-y-6 px-4 py-6">
           {historyQuery.isLoading ? (
@@ -320,8 +406,8 @@ export default function QueryPage() {
                 <MessageSquare className="h-6 w-6 text-brand-foreground" />
               </div>
               <div>
-                <h2 className="text-lg font-semibold text-foreground">基于已采集内容提问</h2>
-                <p className="mt-1 text-sm text-muted-foreground">BM25 + 向量混合检索，回答附来源引用</p>
+                <h2 className="text-lg font-semibold text-foreground">基于当前项目的采集内容提问</h2>
+                <p className="mt-1 text-sm text-muted-foreground">BM25 + 向量混合检索，回答附段落级来源引用</p>
               </div>
               <div className="flex flex-wrap justify-center gap-2">
                 {EXAMPLE_QUESTIONS.map((q) => (
@@ -337,65 +423,81 @@ export default function QueryPage() {
             </div>
           ) : (
             <>
-              {decoratedHistory.map((msg, i) => {
-                const isLastAssistant = msg.role === "assistant" && i === decoratedHistory.length - 1;
+              {messages.map((msg, i) => {
+                const isLastAssistant = msg.role === "assistant" && i === messages.length - 1;
                 const regenerateQuestion = isLastAssistant ? msg.question : undefined;
                 return (
                   <MessageBlock
                     key={msg.id}
                     msg={msg}
-                    retrieval={isLastAssistant ? lastRetrieval : undefined}
-                    onRegenerate={regenerateQuestion ? () => doSend(regenerateQuestion) : undefined}
+                    retrieval={msg.retrieval}
+                    models={msg.models}
+                    streaming={isLastAssistant && streaming}
+                    onRegenerate={!streaming && regenerateQuestion ? () => doSend(regenerateQuestion) : undefined}
+                    onOpenSource={setSourceView}
                   />
                 );
               })}
-              {pendingUserMsg && <MessageBlock msg={pendingUserMsg} />}
-              {pending && (
-                <MessageBlock msg={pending} streaming={streaming} models={pendingModels} retrieval={lastRetrieval} />
-              )}
-              {!pending && streaming && (
-                <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                  <span className="flex gap-1">
-                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-brand/70 [animation-delay:-0.3s]" />
-                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-brand/70 [animation-delay:-0.15s]" />
-                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-brand/70" />
-                  </span>
-                  检索中…
-                </div>
-              )}
             </>
           )}
           <div ref={bottomRef} />
         </div>
       </div>
 
-      {/* 悬浮输入框 */}
       <div className="shrink-0 bg-gradient-to-t from-background via-background to-transparent px-4 pb-5 pt-2">
-        <div className="composer-focus mx-auto flex max-w-3xl items-center gap-2 rounded-2xl border border-border bg-card p-2 shadow-lg transition-all">
-          <Input
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                doSend();
-              }
-            }}
-            placeholder={streaming ? "正在生成回答…" : "输入你的问题，Enter 发送…"}
-            className="h-10 border-0 bg-transparent focus-visible:ring-0"
-            disabled={streaming}
-          />
-          {streaming ? (
-            <Button size="icon" variant="destructive" className="h-10 w-10 shrink-0 rounded-xl" onClick={handleStop} aria-label="停止生成">
-              <Square size={15} />
-            </Button>
-          ) : (
-            <Button size="icon" className={cn("h-10 w-10 shrink-0 rounded-xl", input.trim() && "glow-cta")} onClick={() => doSend()} disabled={!input.trim()} aria-label="发送">
-              <Send size={15} />
-            </Button>
-          )}
+        <div className="mx-auto max-w-3xl">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={knowledgeOnly}
+              onClick={() => setKnowledgeOnly((v) => !v)}
+              className={cn(
+                "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
+                knowledgeOnly
+                  ? "border-brand/50 bg-brand/10 text-foreground"
+                  : "border-border bg-card text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              仅基于知识库（无证据时明确说明，不自由发挥）
+            </button>
+            {knowledgeOnly && <span className="text-[11px] text-muted-foreground">开启后未命中来源将返回证据不足</span>}
+          </div>
+          <div className="composer-focus flex items-center gap-2 rounded-2xl border border-border bg-card p-2 shadow-lg transition-all">
+            <Input
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  doSend();
+                }
+              }}
+              placeholder={streaming ? "正在生成回答…" : "输入你的问题，Enter 发送…"}
+              className="h-10 border-0 bg-transparent focus-visible:ring-0"
+              disabled={streaming}
+            />
+            {streaming ? (
+              <Button size="icon" variant="destructive" className="h-10 w-10 shrink-0 rounded-xl" onClick={session.stop} aria-label="停止生成">
+                <Square size={15} />
+              </Button>
+            ) : (
+              <Button size="icon" className={cn("h-10 w-10 shrink-0 rounded-xl", input.trim() && "glow-cta")} onClick={() => doSend()} disabled={!input.trim()} aria-label="发送">
+                <Send size={15} />
+              </Button>
+            )}
+          </div>
         </div>
       </div>
+      <Dialog open={clearOpen} onClose={() => { if (!clearing) setClearOpen(false); }} title="清空当前会话">
+        <p className="text-sm text-muted-foreground">只会删除当前会话的聊天记录，其它会话与项目不受影响。</p>
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="outline" disabled={clearing} onClick={() => setClearOpen(false)}>保留记录</Button>
+          <Button variant="destructive" loading={clearing} onClick={handleClear}>确认清空</Button>
+        </div>
+      </Dialog>
+      <SourceDialog source={sourceView} onClose={() => setSourceView(null)} />
     </div>
   );
 }

@@ -27,6 +27,8 @@ class AgentState:
     pages_used: int = 0
     steps_used: int = 0
     no_progress_streak: int = 0
+    storage_errors: int = 0
+    index_errors: int = 0
 
     status: str = "running"  # running | finished | budget_exhausted | cancelled | error
     report: str = ""
@@ -35,6 +37,10 @@ class AgentState:
 
     # 累计 token 用量（v3：随 finish 落库，agent_runs 的 extra JSON 兜底列承接）
     usage: dict = field(default_factory=lambda: {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+    # 任务创建参数快照（落库 extra 列；任务中心详情展示与重试使用）
+    task_config: dict = field(default_factory=dict)
+    # 所属项目/知识库（个人版多主题隔离）
+    project_id: str = "default"
 
     cancel_flag: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -98,10 +104,14 @@ class AgentState:
             "status": self.status,
             "pages_used": self.pages_used,
             "steps_used": self.steps_used,
+            "storage_errors": self.storage_errors,
+            "index_errors": self.index_errors,
             "findings": findings,
             "finding_count": len(self.findings),
             "report": self.report,
             "error": self.error,
             "usage": self.usage,
+            "task_config": self.task_config,
+            "project_id": self.project_id or "default",
             "created_at": self.created_at,
         }

@@ -18,7 +18,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -27,7 +27,11 @@ from nia.agent.events import AgentEvent, AgentEventType
 from nia.agent.state import AgentState
 from nia.crawler.models import CrawlConfig
 from nia.utils.config import Config
+from nia.utils.timeutil import utcnow
 from nia.utils.url_safety import is_safe_url
+from nia.api.prerequisites import require_llm_configured
+from nia.api.projects import resolve_project_id, require_project
+from nia.services import slots, task_registry
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +54,7 @@ class AgentRun:
     finished: bool = False
     notify: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
+    registered_status: bool = False
 
 
 _runs: dict[str, AgentRun] = {}
@@ -71,7 +76,7 @@ class _EventBus:
             try:
                 import redis.asyncio as aioredis
 
-                self._redis = aioredis.from_url(Config.REDIS_URL, decode_responses=True)
+                self._redis = aioredis.from_url(Config.REDIS_URL, decode_responses=True, protocol=2)
                 await self._redis.ping()
             except Exception as e:
                 logger.warning(f"agent event bus: Redis 不可用，降级纯内存模式（{e}）")
@@ -185,6 +190,8 @@ class AgentRequest(BaseModel):
     max_pages: int | None = Field(default=None, ge=1, le=200)
     max_depth: int | None = Field(default=None, ge=0, le=5)
     use_js: bool = False
+    retry_of: str | None = Field(default=None, max_length=64)  # 由任务中心重试创建时记录原任务
+    project_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("goal")
     @classmethod
@@ -221,13 +228,19 @@ class AgentRequest(BaseModel):
 # ── 后台运行 + 持久化 ────────────────────────────────────────────
 
 
-def _persist_run(state: AgentState) -> None:
-    """把 agent run 记录落 MySQL；失败不影响实时运行。"""
+def _persist_run(state: AgentState, finished: bool = False) -> None:
+    """把 agent run 记录落 MySQL；失败不影响实时运行。
+
+    启动时先落一条 running 记录（刷新/重启后任务不会凭空消失），
+    结束时写终态与 finished_at；报告、发现与 usage 长期保留在 MySQL。
+    """
     try:
         from nia.storage.database import get_db
 
-        db = get_db()
-        db.upsert("agent_runs", state.to_dict())
+        doc = state.to_dict()
+        if finished:
+            doc["finished_at"] = utcnow().isoformat()
+        get_db().upsert("agent_runs", doc)
     except Exception as e:
         logger.warning(f"persist agent run failed: {e}")
 
@@ -236,23 +249,34 @@ async def _runner(run_id: str) -> None:
     run = _runs[run_id]
 
     # v3.2：Agent 抓到的页面落库 + RAG 索引（打通「Agent 采集 → 语义问答」闭环）。
-    # metadata.task_id = run_id，删除时可按 run 精确清理；raw_html 留空避免大 HTML 撑库。
+    # 保存原始 HTML，供数据详情预览；持久化失败通过事件和最终状态反馈。
     from nia.api.crawl import _persist_page
 
     async def on_page(page) -> None:
-        await asyncio.get_running_loop().run_in_executor(
+        result = await asyncio.get_running_loop().run_in_executor(
             None,
             _persist_page,
             page.url,
             page.title,
             page.text,
-            "",
+            page.html,
             run.state.run_id,
             "agent",
+            "",
+            run.state.project_id or "default",
         )
+        if not result.stored:
+            run.state.storage_errors += 1
+        elif not result.indexed and not result.index_pending:
+            run.state.index_errors += 1
+        if result.error:
+            _emit(run, AgentEvent("observation", {
+                "tool": "persist_page",
+                "result": {"url": page.url, "stored": result.stored, "indexed": result.indexed, "warning": result.error},
+            }))
 
-    agent = AutonomousCrawlAgent(run.state, run.config, on_page=on_page)
     try:
+        agent = AutonomousCrawlAgent(run.state, run.config, on_page=on_page)
         async for ev in agent.run():
             _emit(run, ev)
     except asyncio.CancelledError:
@@ -267,10 +291,14 @@ async def _runner(run_id: str) -> None:
     finally:
         run.finished = True
         try:
-            await asyncio.get_running_loop().run_in_executor(None, _persist_run, run.state)
+            await asyncio.get_running_loop().run_in_executor(None, _persist_run, run.state, True)
         except Exception as e:
             logger.warning(f"persist agent run failed: {e}")
         _emit(run, AgentEvent(AgentEventType.EOF, {}))
+        if not run.registered_status:
+            task_registry.update_status(run.state.run_id, run.state.status or "failed", run.state.error or "")
+            slots.release()
+            run.registered_status = True
 
 
 def _gc_runs() -> None:
@@ -284,8 +312,11 @@ def _gc_runs() -> None:
             r.task.cancel()
 
 
-def _active_runs() -> int:
-    return sum(1 for r in _runs.values() if not r.finished)
+def _active_runs(project_id: str | None = None) -> int:
+    runs = list(_runs.values())
+    if project_id:
+        runs = [r for r in runs if (getattr(r.state, "project_id", None) or "default") == project_id]
+    return sum(1 for r in runs if not r.finished)
 
 
 def _sse_frame(payload: dict) -> str:
@@ -298,13 +329,20 @@ def _sse_frame(payload: dict) -> str:
 
 
 @router.post("")
-async def start_agent(req: AgentRequest):
-    """启动一个自主爬取 Agent，立即返回 run_id。"""
-    if _active_runs() >= Config.MAX_CONCURRENT_CRAWLS:
-        raise HTTPException(429, f"同时运行的 Agent 任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
+async def start_agent(req: AgentRequest, request: Request = None):
+    """启动一个自主爬取 Agent，立即返回 run_id（支持 Idempotency-Key 防重复）。"""
+    require_llm_configured()
+    project_id = require_project(resolve_project_id(request, req.project_id))
+    req.project_id = project_id
+    idem_key = request.headers.get("idempotency-key") if request is not None else None
+    existing = task_registry.lookup("agent", idem_key)
+    if existing:
+        return task_registry._response_of(existing)
+    if not slots.try_acquire():
+        raise HTTPException(429, f"同时运行的任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
 
     run_id = uuid.uuid4().hex
-    state = AgentState(run_id=run_id, goal=req.goal, seeds=req.seeds)
+    state = AgentState(run_id=run_id, goal=req.goal, seeds=req.seeds, project_id=project_id)
     if req.max_pages is not None:
         state.budget_pages = req.max_pages
     config = CrawlConfig(
@@ -312,23 +350,48 @@ async def start_agent(req: AgentRequest):
         max_pages=state.budget_pages,
         use_js=req.use_js,
     )
+    state.task_config = {
+        "goal": req.goal,
+        "seeds": list(req.seeds),
+        "max_pages": state.budget_pages,
+        "max_depth": config.max_depth,
+        "use_js": req.use_js,
+        "retry_of": req.retry_of,
+        "project_id": project_id,
+    }
     run = AgentRun(state=state, config=config)
     _runs[run_id] = run
+    response = {"run_id": run_id, "status": "running", "goal": req.goal, "seeds": req.seeds, "project_id": project_id}
+    dup = task_registry.register(run_id, "agent", project_id, idem_key, response, status="running")
+    if dup:
+        _runs.pop(run_id, None)
+        slots.release()
+        return dup
+    # 先落初始快照：刷新/重启后任务详情仍能找到它（无运行实例时显示为已中断）
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, _persist_run, state, False)
+    except Exception as e:
+        logger.warning(f"persist initial agent run failed: {e}")
     run.task = asyncio.create_task(_runner(run_id))
     _gc_runs()
-    return {"run_id": run_id, "status": "running", "goal": req.goal, "seeds": req.seeds}
+    return response
 
 
 @router.get("/{run_id}/stream")
-async def stream_agent(run_id: str, last_event_id: str | None = Header(default=None, alias="Last-Event-ID")):
+async def stream_agent(
+    run_id: str,
+    after: int = Query(0, ge=0),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+):
     """SSE：实时推送 Agent 的思考/动作/观察/发现/报告。
 
     支持断线重连：浏览器自动携带 Last-Event-ID，从该 seq 之后续传；
+    任务详情页恢复时也可用 `?after=<seq>` 从已回放的位置续接。
     run 已被 GC/重启时从 Redis Stream 恢复。
     """
-    after_seq = 0
+    after_seq = max(0, int(after or 0))
     if last_event_id and last_event_id.isdigit():
-        after_seq = int(last_event_id)
+        after_seq = max(after_seq, int(last_event_id))
 
     run = _runs.get(run_id)
     if run is not None:
@@ -349,15 +412,14 @@ async def stream_agent(run_id: str, last_event_id: str | None = Header(default=N
 
 
 async def _stream_from_memory(run: AgentRun, after_seq: int):
-    # 事件 i 的 seq = run.dropped + i + 1，故续传起点（列表下标）= after_seq - run.dropped
-    idx = max(0, after_seq - run.dropped) if after_seq else 0
+    # 以绝对序号续传，缓冲裁剪后不能再把列表下标当作全局序号。
+    cursor = after_seq
     deadline = time.monotonic() + _STREAM_WALL_LIMIT
     while True:
-        if idx < run.dropped:  # 缓冲区被裁剪过，跳到现存最早事件
-            idx = run.dropped
-        while idx < run.dropped + len(run.events):
-            ev = run.events[idx - run.dropped]
-            idx += 1
+        for ev in list(run.events):
+            if ev.seq <= cursor:
+                continue
+            cursor = ev.seq
             if ev.type is AgentEventType.EOF:
                 yield "data: [DONE]\n\n"
                 return
@@ -398,24 +460,106 @@ async def _stream_from_bus(run_id: str, after_seq: int):
             yield ": heartbeat\n\n"
 
 
+def _load_run_doc(run_id: str) -> dict | None:
+    """读取持久化的运行快照（报告与发现长期保留；事件只保留 24 小时）。"""
+    try:
+        from nia.storage.database import get_db
+
+        return get_db().get("agent_runs", run_id=run_id)
+    except Exception as e:
+        logger.warning(f"read agent run failed: {e}")
+        return None
+
+
 @router.get("/{run_id}/events")
 async def replay_agent_events(
     run_id: str,
     after: int = Query(0, ge=0),
-    limit: int = Query(1000, ge=1, le=2000),
+    limit: int = Query(500, ge=1, le=2000),
 ):
-    """历史回放：返回 run 的事件列表（内存优先，回退 Redis Stream）。
+    """历史回放（分页）：内存优先，回退 Redis Stream，事件过期时回退已保存快照。
 
-    前端「历史运行回放」用这个端点把时间线复原。
+    响应带 next_after / has_more / events_expired / snapshot，前端据此分页拉全，
+    事件过期（默认 24h）后仍能恢复报告与摘要，而不是停在"运行中"。
     """
     run = _runs.get(run_id)
     if run is not None:
-        events = [ev.to_payload() for ev in run.events if ev.seq > after and ev.type is not AgentEventType.EOF]
-        return {"run_id": run_id, "finished": run.finished, "events": events[:limit]}
+        available = [ev.to_payload() for ev in run.events if ev.seq > after and ev.type is not AgentEventType.EOF]
+        page = available[:limit]
+        first_seq = next((ev.seq for ev in run.events if ev.type is not AgentEventType.EOF), None)
+        trimmed = bool(run.dropped or (first_seq is not None and first_seq > 1 and after < first_seq - 1))
+        return {
+            "run_id": run_id,
+            "finished": run.finished,
+            "status": run.state.status,
+            "events": page,
+            "next_after": int(page[-1]["seq"]) if page else after,
+            "has_more": len(available) > limit,
+            "events_available": True,
+            "events_expired": False,
+            "incomplete": trimmed,
+            "message": "部分早期事件已被缓冲裁剪，结果与报告仍完整" if trimmed else "",
+            "snapshot": None,
+        }
 
-    payloads = await _bus.read_since(run_id, after, count=limit)
-    finished = await _bus.finished_marker(run_id)
-    return {"run_id": run_id, "finished": finished, "events": payloads}
+    # 不在内存：读 Redis Stream（断线续传/回放）
+    payloads = [
+        p for p in await _bus.read_since(run_id, after, count=limit + 1)
+        if p.get("type") != AgentEventType.EOF.value
+    ]
+    has_stream = bool(await _bus.read_since(run_id, 0, count=1))
+    if has_stream:
+        page = payloads[:limit]
+        return {
+            "run_id": run_id,
+            "finished": await _bus.finished_marker(run_id),
+            "status": None,
+            "events": page,
+            "next_after": int(page[-1]["seq"]) if page else after,
+            "has_more": len(payloads) > limit,
+            "events_available": True,
+            "events_expired": False,
+            "incomplete": False,
+            "message": "",
+            "snapshot": None,
+        }
+
+    # 事件不可用（超过 24h TTL 或后端重启后 Redis 未保留）：回退 MySQL 快照
+    doc = await asyncio.get_running_loop().run_in_executor(None, _load_run_doc, run_id)
+    if not doc:
+        raise HTTPException(404, "任务不存在，或事件与运行记录均已过期")
+    raw_status = doc.get("status") or ""
+    # 数据库有记录但本进程没有运行实例：原始 running/queued 已无法继续，按中断处理
+    effective = "interrupted" if raw_status in ("", "running", "queued") else raw_status
+    terminal = effective not in ("running", "queued")
+    snapshot = {
+        "status": effective,
+        "goal": doc.get("goal") or "",
+        "report": doc.get("report") or "",
+        "findings": doc.get("findings") or [],
+        "error": doc.get("error") or "",
+        "pages_used": doc.get("pages_used") or 0,
+        "steps_used": doc.get("steps_used") or 0,
+        "finding_count": doc.get("finding_count", len(doc.get("findings") or [])),
+        "usage": doc.get("usage") or {},
+    }
+    return {
+        "run_id": run_id,
+        "finished": True,
+        "status": effective,
+        "events": [],
+        "next_after": after,
+        "has_more": False,
+        "events_available": False,
+        "events_expired": True,
+        "incomplete": True,
+        "message": (
+            "事件回放已过期（事件仅保留 24 小时），已恢复保存的报告与摘要"
+            if terminal
+            else "后端已重启，该任务的运行实例已中断；事件回放不可用，可重试任务"
+        ),
+        "snapshot": snapshot,
+    }
 
 
 @router.post("/{run_id}/cancel")
@@ -447,12 +591,17 @@ async def get_agent_run(run_id: str):
 
 
 @router.get("")
-async def list_agent_runs(limit: int = Query(20, ge=1, le=100)):
-    """最近的 Agent 运行记录。"""
+async def list_agent_runs(request: Request, limit: int = Query(20, ge=1, le=100)):
+    """最近的 Agent 运行记录（按当前项目隔离，与其它数据视图口径一致）。"""
+    project_id = resolve_project_id(request)
+    require_project(project_id)
     try:
         from nia.storage.database import get_db
 
-        return {"runs": get_db().list("agent_runs", order_by="created_at", limit=limit, exclude=("report", "findings"))}
+        return {"runs": get_db().list(
+            "agent_runs", filters={"project_id": project_id},
+            order_by="created_at", limit=limit, exclude=("report", "findings"),
+        )}
     except Exception as e:
         logger.warning(f"list agent runs failed: {e}")
-        return {"runs": []}
+        raise HTTPException(503, "无法读取历史运行，请检查 MySQL 连接后重试") from e
