@@ -128,7 +128,7 @@ def test_schedules_fetch_fresh_content_and_keep_partial_status(monkeypatch):
 
 def test_monitor_counts_agent_batch_and_scheduled_work(monkeypatch):
     from nia.api import monitor
-    monkeypatch.setattr(crawl, '_active_tasks', lambda: 2)
-    monkeypatch.setattr(agent, '_active_runs', lambda: 1)
+    monkeypatch.setattr(crawl, '_active_tasks', lambda project_id=None: 2)
+    monkeypatch.setattr(agent, '_active_runs', lambda project_id=None: 1)
     monkeypatch.setattr(schedules, '_running', {'scheduled-work'})
     assert monitor._queue_pending() == 4

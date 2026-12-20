@@ -76,7 +76,7 @@ class _EventBus:
             try:
                 import redis.asyncio as aioredis
 
-                self._redis = aioredis.from_url(Config.REDIS_URL, decode_responses=True)
+                self._redis = aioredis.from_url(Config.REDIS_URL, decode_responses=True, protocol=2)
                 await self._redis.ping()
             except Exception as e:
                 logger.warning(f"agent event bus: Redis 不可用，降级纯内存模式（{e}）")
@@ -312,8 +312,11 @@ def _gc_runs() -> None:
             r.task.cancel()
 
 
-def _active_runs() -> int:
-    return sum(1 for r in _runs.values() if not r.finished)
+def _active_runs(project_id: str | None = None) -> int:
+    runs = list(_runs.values())
+    if project_id:
+        runs = [r for r in runs if (getattr(r.state, "project_id", None) or "default") == project_id]
+    return sum(1 for r in runs if not r.finished)
 
 
 def _sse_frame(payload: dict) -> str:

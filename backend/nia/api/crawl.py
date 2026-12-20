@@ -126,7 +126,7 @@ def _publish_redis(payload: str) -> None:
 
         with _redis_lock:
             if _redis_client is None:
-                _redis_client = redis_lib.from_url(Config.REDIS_URL, decode_responses=True)
+                _redis_client = redis_lib.from_url(Config.REDIS_URL, decode_responses=True, protocol=2)
         _redis_client.publish("nia:crawl:progress", payload)
     except Exception as e:
         logger.debug(f"Redis publish skipped: {e}")
@@ -157,8 +157,11 @@ def _gc_tasks() -> None:
         _tasks.pop(tid, None)
 
 
-def _active_tasks() -> int:
-    return sum(1 for t in list(_tasks.values()) + list(_batches.values())
+def _active_tasks(project_id: str | None = None) -> int:
+    items = list(_tasks.values()) + list(_batches.values())
+    if project_id:
+        items = [t for t in items if (t.get("project_id") or "default") == project_id]
+    return sum(1 for t in items
                if t.get("status") not in ("completed", "partial", "failed", "cancelled"))
 
 

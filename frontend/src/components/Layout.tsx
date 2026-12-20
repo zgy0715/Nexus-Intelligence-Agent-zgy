@@ -136,7 +136,7 @@ export default function Layout() {
               aria-label={mobileNavOpen ? "关闭导航" : "打开导航"}
               aria-expanded={mobileNavOpen}
               onClick={() => setMobileNavOpen((v) => !v)}
-              className="flex h-9 w-9 items-center justify-center rounded-lg border border-border text-muted-foreground md:hidden"
+              className="flex h-9 w-9 items-center justify-center rounded-lg border border-border text-muted-foreground lg:hidden"
             >
               {mobileNavOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
             </button>
@@ -144,8 +144,9 @@ export default function Layout() {
         </div>
 
         {/* 水平导航标签（桌面）/ 抽屉（窄屏） */}
-        <nav className="mx-auto hidden max-w-[1440px] px-4 md:block lg:px-8">
-          <div className="-mb-px flex gap-1 overflow-x-auto no-scrollbar">
+        <nav className="mx-auto hidden max-w-[1440px] px-4 lg:block lg:px-8">
+          {/* 保留滚动条：窄一些的桌面宽度下后几个标签仍可横向滚动发现 */}
+          <div className="-mb-px flex gap-1 overflow-x-auto pb-0.5">
             {NAV_ITEMS.map((item) => (
               <NavLink
                 key={item.to}
@@ -167,7 +168,7 @@ export default function Layout() {
           </div>
         </nav>
         {mobileNavOpen && (
-          <nav className="border-t border-border bg-card px-3 pb-3 pt-1 md:hidden" aria-label="移动导航">
+          <nav className="border-t border-border bg-card px-3 pb-3 pt-1 lg:hidden" aria-label="移动导航">
             <div className="grid grid-cols-2 gap-1">
               {NAV_ITEMS.map((item) => (
                 <NavLink

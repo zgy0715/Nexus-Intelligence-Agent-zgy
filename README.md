@@ -182,12 +182,12 @@ JS 渲染（抓重 JS 站点时勾选）：`python -m playwright install chromiu
 后端自带离线单元测试（不依赖 MySQL / Redis / DeepSeek / 外网 DNS）：
 
 ```bash
-cd backend && python -m pytest        # 120 项：采集管线 / API 错误与事件续传 / 统一任务恢复重试 / 项目与导出 / 字段Schema证据 / RSS / 主题报告 / 幂等 / 异步索引 / SSRF / 上下文压缩 / Agent 集成 / BM25
+cd backend && python -m pytest        # 123 项：采集管线 / API 错误与事件续传 / 统一任务恢复重试 / 项目隔离口径 / 项目与导出 / 字段Schema证据 / RSS / 主题报告 / 幂等 / 异步索引 / SSRF / 上下文压缩 / Agent 集成 / BM25
 python verify.py                      # 端到端自检（依赖 + RAG 冒烟 + 基础设施连通性）
 python scripts/e2e_check.py           # 29 项全模块在线检验（需服务在跑 + API Key：Agent 实跑/问答/导出/定时/取消/图谱/成本）
 ```
 
-前端：`npm test`（39 项离线回归，涵盖问答异常/停止、任务状态与恢复、主题订阅、移动导航与错误提示）· `npm run check`（tsc）· `npm run lint` · `npm run build`。
+前端：`npm test`（41 项离线回归，涵盖问答异常/停止、任务状态与恢复、主题订阅、命令面板、移动导航与错误提示）· `npm run check`（tsc）· `npm run lint` · `npm run build`。
 CI（`.github/workflows/ci.yml`）自动跑：后端 pytest + 前端测试/tsc/eslint/build，全绿才算通过。
 
 产品体验审查、本次修复和下一阶段的建议见 [产品审查报告](docs/product-review.md)。
@@ -223,6 +223,13 @@ MYSQL_URL="mysql+pymysql://root:<密码>@127.0.0.1:3306/nia_e2e?charset=utf8mb4"
 - **只读分享页**：报告/大屏生成公开只读链接，便于分享分发。
 
 ## 更新日志
+
+### 2026-12-20 — v2.2.1：全功能实操测试后的隔离一致性收尾
+
+- **项目隔离口径补齐**：任务详情/事件/取消/重试按当前知识库校验归属（跨项目统一 404，不泄露存在性）；监控 `stats/domains/alert/timeseries/graph/cost/changes/heatmap` 全部按 `X-Project-Id` 过滤并返回 `project_id`；活跃任务数也按项目统计
+- **导航可发现性**：命令面板补「任务中心」「主题订阅」；窄桌面（<1024px）改用抽屉导航，水平导航保留滚动条，不再把「任务监控」「系统设置」藏在没有提示的裁切区
+- **工程**：所有 Redis 连接显式 `protocol=2`，消除 RESP3→RESP2 回退警告与模块命令解析器不适配隐患
+- **回归**：离线后端 123 项 / 前端 41 项；真实环境验收 16/16、中文 RAG 评测 Recall@K/MRR/覆盖率/答案正确率 1.0；跨项目详情 404、监控统计按项目分化、Redis 警告 0 条均实测确认
 
 ### 2026-12-20 — v2.2：全链路闭环（项目隔离 / 异步索引 / 主题订阅 / 真实环境验收）
 

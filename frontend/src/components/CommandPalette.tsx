@@ -12,7 +12,9 @@ import {
   CornerDownLeft,
   Database,
   Globe,
+  ListChecks,
   MessageSquare,
+  Radar,
   Search,
   Settings,
 } from "lucide-react";
@@ -33,6 +35,8 @@ const COMMANDS: CommandItem[] = [
   { label: "定时采集", hint: "周期任务 / 变更监控", to: "/schedules", icon: CalendarClock, keywords: "schedule cron 定时 监控 变更" },
   { label: "语义问答", hint: "流式 RAG 问答", to: "/qa", icon: MessageSquare, keywords: "qa query 问答 检索" },
   { label: "数据浏览", hint: "已爬取数据", to: "/data", icon: Database, keywords: "data 数据 浏览" },
+  { label: "任务中心", hint: "统一任务 / 恢复与重试", to: "/tasks", icon: ListChecks, keywords: "task tasks 任务 中心 重试 恢复" },
+  { label: "主题订阅", hint: "周期跟踪 / 报告", to: "/topics", icon: Radar, keywords: "topic topics 主题 订阅 报告" },
   { label: "任务监控", hint: "统计图表", to: "/monitor", icon: Activity, keywords: "monitor 监控 统计 图表" },
   { label: "系统设置", hint: "服务状态与配置", to: "/settings", icon: Settings, keywords: "settings 设置 配置 状态" },
 ];

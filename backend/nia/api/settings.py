@@ -96,7 +96,7 @@ def _probe_redis() -> dict:
         import redis as redis_lib
 
         client = redis_lib.from_url(
-            Config.REDIS_URL, decode_responses=True,
+            Config.REDIS_URL, decode_responses=True, protocol=2,
             socket_connect_timeout=2, socket_timeout=2,
         )
         try:

@@ -20,7 +20,7 @@ class CaptchaSolver:
     def __init__(self):
         self.llm = LLMClient()
         self.ocr = ddddocr.DdddOcr(show_ad=False)
-        self.redis = redis.from_url(Config.REDIS_URL, decode_responses=True)
+        self.redis = redis.from_url(Config.REDIS_URL, decode_responses=True, protocol=2)
 
     def solve_text_captcha(self, image_bytes: bytes) -> str:
         captcha_hash = self._compute_hash(image_bytes)

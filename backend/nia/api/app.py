@@ -208,7 +208,7 @@ async def readiness_check():
     def _ping_redis() -> bool:
         import redis as redis_lib
 
-        client = redis_lib.from_url(Config.REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
+        client = redis_lib.from_url(Config.REDIS_URL, socket_connect_timeout=2, socket_timeout=2, protocol=2)
         try:
             return bool(client.ping())
         finally:

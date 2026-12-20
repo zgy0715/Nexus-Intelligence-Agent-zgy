@@ -20,7 +20,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from nia.api.projects import resolve_project_id
+from nia.api.projects import resolve_project_id, require_project
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +192,23 @@ async def _resolve_task(task_id: str) -> tuple[str | None, Any, dict | None]:
     if kind is None or doc is None:
         raise HTTPException(404, "任务不存在")
     return kind, None, doc
+
+
+async def _scoped_task(task_id: str, request: Request) -> tuple[str, str, Any, dict]:
+    """按当前项目解析任务并校验归属，避免切到 A 知识库后按 ID 读到 B 知识库的任务。
+
+    列表端点已经按项目过滤，详情/事件/取消/重试必须同口径；不匹配时统一回
+    404「任务不存在」，不泄露其它项目任务的存在性。
+    """
+    pid = resolve_project_id(request)
+    require_project(pid)
+    kind, live, doc = await _resolve_task(task_id)
+    if kind is None or doc is None:
+        raise HTTPException(404, "任务不存在")
+    owner = str(_detail(kind, doc, live).get("project_id") or "default")
+    if owner != pid:
+        raise HTTPException(404, "任务不存在")
+    return pid, kind, live, doc
 
 
 def _agent_config(doc: dict) -> dict:
@@ -437,11 +454,9 @@ async def list_tasks(
 
 
 @router.get("/{task_id}")
-async def get_task(task_id: str):
+async def get_task(task_id: str, request: Request):
     """统一任务详情：状态、配置、统计、报告/发现（Agent）与事件流状态。"""
-    kind, live, doc = await _resolve_task(task_id)
-    if kind is None or doc is None:
-        raise HTTPException(404, "任务不存在")
+    _, kind, live, doc = await _scoped_task(task_id, request)
     detail = _detail(kind, doc, live)
     if kind == "single":
         detail["extracted_data"] = detail.pop("_extracted_data", {})
@@ -451,6 +466,7 @@ async def get_task(task_id: str):
 @router.get("/{task_id}/events")
 async def get_task_events(
     task_id: str,
+    request: Request,
     after: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
 ):
@@ -461,9 +477,7 @@ async def get_task_events(
     ``events_expired=true`` 与可用的任务快照/摘要（Agent 还会带保存的报告），
     不会让界面停在"运行中"。
     """
-    kind, live, doc = await _resolve_task(task_id)
-    if kind is None or doc is None:
-        raise HTTPException(404, "任务不存在")
+    _, kind, live, doc = await _scoped_task(task_id, request)
 
     detail = _detail(kind, doc, live)
     status = detail["status"]
@@ -567,11 +581,9 @@ async def get_task_events(
 
 
 @router.post("/{task_id}/cancel")
-async def cancel_task(task_id: str):
+async def cancel_task(task_id: str, request: Request):
     """统一取消入口：Agent 协作式取消、批量任务下一检查点取消、单页步骤间取消。"""
-    kind, live, doc = await _resolve_task(task_id)
-    if kind is None or doc is None:
-        raise HTTPException(404, "任务不存在")
+    _, kind, live, doc = await _scoped_task(task_id, request)
     status = _effective_status(kind, doc.get("status"), live)
     if status not in _ACTIVE:
         return {"message": f"任务已结束（{status}），无需取消", "status": status}
@@ -596,11 +608,9 @@ async def cancel_task(task_id: str):
 
 
 @router.post("/{task_id}/retry")
-async def retry_task(task_id: str):
+async def retry_task(task_id: str, request: Request):
     """按原任务保存的配置创建一个新任务（不覆盖原记录，新任务记录 retry_of）。"""
-    kind, live, doc = await _resolve_task(task_id)
-    if kind is None or doc is None:
-        raise HTTPException(404, "任务不存在")
+    _, kind, live, doc = await _scoped_task(task_id, request)
     status = _effective_status(kind, doc.get("status"), live)
     if status in _ACTIVE:
         raise HTTPException(409, "任务仍在运行，结束或中断后才能重试")
