@@ -289,8 +289,7 @@ export default function TaskDetailPage() {
     actionRef.current = true;
     setBusy(true);
     try {
-      if (detail.kind === "agent") await api.cancelAgent(detail.id);
-      else await api.cancelBatch(detail.id);
+      await api.cancelTask(detail.id);
       toast.info("已请求取消", { description: "任务会在当前步骤/批次结束后停止并保存结果" });
     } catch (e) {
       toast.error("取消失败", { description: e instanceof Error ? e.message : String(e) });
@@ -493,7 +492,7 @@ export default function TaskDetailPage() {
             </>
           )}
 
-          {detail.kind === "batch" && (
+          {(detail.kind === "batch" || detail.kind === "schedule") && (
             <>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
                 <StatCard label="已抓取页面" value={num("pages_crawled")} />

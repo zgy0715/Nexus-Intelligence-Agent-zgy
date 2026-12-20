@@ -10,7 +10,7 @@ import logging
 import uuid
 from datetime import timedelta
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -18,6 +18,8 @@ from nia.storage.database import get_db
 from nia.utils.timeutil import utcnow
 from nia.utils.url_safety import is_safe_url
 from nia.api.prerequisites import require_llm_configured
+from nia.api.projects import resolve_project_id, require_project
+from nia.services import slots
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +47,7 @@ class ScheduleRequest(BaseModel):
     same_domain_only: bool = True
     use_js: bool = False
     enabled: bool = True
+    project_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("seeds")
     @classmethod
@@ -85,9 +88,11 @@ def _serialize(doc: dict) -> dict:
 
 
 @router.get("")
-async def list_schedules():
+async def list_schedules(request: Request, project_id: str | None = None):
+    pid = resolve_project_id(request, project_id)
+
     def _read():
-        return [_serialize(d) for d in get_db().list("crawl_schedules", order_by="created_at", limit=100)]
+        return [_serialize(d) for d in get_db().list("crawl_schedules", filters={"project_id": pid}, order_by="created_at", limit=100)]
 
     try:
         return {"schedules": await asyncio.get_running_loop().run_in_executor(None, _read)}
@@ -97,12 +102,15 @@ async def list_schedules():
 
 
 @router.post("")
-async def create_schedule(req: ScheduleRequest):
+async def create_schedule(req: ScheduleRequest, request: Request = None):
     if req.instruction.strip():
         require_llm_configured()
+    pid = require_project(resolve_project_id(request, req.project_id))
+    req.project_id = pid
     doc = {
         "id": uuid.uuid4().hex,
         **req.model_dump(),
+        "project_id": pid,
         "last_run_at": None,
         "next_run_at": utcnow(),  # 创建后立即跑首轮
         "last_status": "",
@@ -117,10 +125,14 @@ async def create_schedule(req: ScheduleRequest):
 
 
 @router.patch("/{schedule_id}")
-async def update_schedule(schedule_id: str, req: SchedulePatch):
+async def update_schedule(schedule_id: str, req: SchedulePatch, request: Request = None):
+    pid = resolve_project_id(request)
+
     def _update():
         db = get_db()
         doc = db.get("crawl_schedules", id=schedule_id)
+        if doc and (doc.get("project_id") or "default") != pid:
+            return None
         if not doc:
             return None
         patch = {k: v for k, v in req.model_dump().items() if v is not None}
@@ -138,9 +150,15 @@ async def update_schedule(schedule_id: str, req: SchedulePatch):
 
 
 @router.delete("/{schedule_id}")
-async def delete_schedule(schedule_id: str):
+async def delete_schedule(schedule_id: str, request: Request = None):
+    pid = resolve_project_id(request)
+
     def _delete():
-        return get_db().delete("crawl_schedules", filters={"id": schedule_id})
+        db = get_db()
+        doc = db.get("crawl_schedules", id=schedule_id)
+        if not doc or (doc.get("project_id") or "default") != pid:
+            return 0
+        return db.delete("crawl_schedules", filters={"id": schedule_id})
 
     deleted = await _run_db(_delete)
     if not deleted:
@@ -149,62 +167,120 @@ async def delete_schedule(schedule_id: str):
 
 
 @router.post("/{schedule_id}/run")
-async def run_schedule_now(schedule_id: str):
+async def run_schedule_now(schedule_id: str, request: Request = None):
+    pid = resolve_project_id(request)
+
     def _read():
-        return get_db().get("crawl_schedules", id=schedule_id)
+        doc = get_db().get("crawl_schedules", id=schedule_id)
+        if doc and (doc.get("project_id") or "default") != pid:
+            return None
+        return doc
 
     doc = await _run_db(_read)
     if not doc:
         raise HTTPException(404, "定时任务不存在")
     if schedule_id in _running:
         raise HTTPException(429, "该任务正在运行中")
-    asyncio.create_task(_run_schedule(doc))
-    return {"message": "已触发立即执行"}
+    if not slots.try_acquire():
+        raise HTTPException(429, f"同时运行的任务已达上限（{slots.limit()}），请稍后再试")
+    run_id = uuid.uuid4().hex
+    asyncio.create_task(_run_schedule(doc, pre_acquired=True, task_id=run_id))
+    return {"message": "已触发立即执行", "task_id": run_id}
 
 
 # ── 调度器 ────────────────────────────────────────────────────────
 
 
-async def _run_schedule(doc: dict) -> None:
+async def _run_schedule(doc: dict, pre_acquired: bool = False, task_id: str | None = None) -> None:
     from nia.api.crawl import PageSink
     from nia.crawler import CrawlConfig, CrawlEngine
 
     schedule_id = doc["id"]
     if schedule_id in _running:
+        if pre_acquired:
+            slots.release()
+        return
+    if not pre_acquired and not slots.try_acquire():
+        logger.info("schedule %s skipped: global task budget full", schedule_id)
         return
     _running.add(schedule_id)
-    run_id = uuid.uuid4().hex
+    run_id = task_id or uuid.uuid4().hex
+    project_id = doc.get("project_id") or "default"
     loop = asyncio.get_running_loop()
     status = "completed"
+    stats: dict = {}
+    created_at = utcnow()
+    started_at_iso = created_at.isoformat()
     try:
         cfg = CrawlConfig(
             max_depth=doc.get("max_depth") or 0,
             max_pages=doc.get("max_pages") or 20,
             same_domain_only=bool(doc.get("same_domain_only", True)),
             use_js=bool(doc.get("use_js")),
-            # 监控需要重新检查远端内容，不能复用默认一天的演示缓存。
             html_cache_ttl=0,
         )
         if doc.get("instruction"):
             require_llm_configured()
-        sink = PageSink(run_id, "schedule")
+        seeds = list(doc.get("seeds") or [])
+        feeds = list(doc.get("feeds") or [])
+        if feeds:
+            from nia.crawler.rss import fetch_feed_links
+            for feed in feeds[:5]:
+                items = await asyncio.to_thread(fetch_feed_links, feed, 5)
+                for item in items:
+                    if item["url"] not in seeds:
+                        seeds.append(item["url"])
+        if not seeds:
+            raise RuntimeError("没有可抓取的来源 URL（RSS 解析为空或未配置网页来源）")
+        sink = PageSink(run_id, "schedule", project_id=project_id)
 
         result = await CrawlEngine(cfg).crawl(
-            doc.get("seeds") or [], doc.get("instruction") or "",
+            seeds, doc.get("instruction") or "",
             on_page=sink.on_page, on_finding=sink.on_finding,
         )
         status = result["status"]
-        logger.info(
-            "schedule %s run done: %s pages", schedule_id, result["stats"]["pages_crawled"]
-        )
+        stats = result.get("stats") or {}
+        logger.info("schedule %s run done: %s pages", schedule_id, stats.get("pages_crawled", 0))
+        # 主题订阅：生成变化报告
+        if doc.get("topic_id"):
+            try:
+                from nia.api.topics import maybe_generate_topic_report
+                await maybe_generate_topic_report(doc["topic_id"], project_id, run_id, since=created_at)
+            except Exception as e:
+                logger.warning("topic report generation failed for %s: %s", schedule_id, e)
     except Exception as e:
         status = "failed"
+        stats = {"error": str(e)[:300]}
         logger.warning(f"schedule {schedule_id} run failed: {e}")
     finally:
         _running.discard(schedule_id)
+        slots.release()
 
         def _finish():
-            get_db().upsert("crawl_schedules", {
+            db = get_db()
+            try:
+                db.upsert("crawl_tasks", {
+                    "task_id": run_id,
+                    "kind": "schedule",
+                    "url": (doc.get("seeds") or [""])[0],
+                    "seeds": list(doc.get("seeds") or []),
+                    "instruction": doc.get("instruction") or "",
+                    "status": status,
+                    "progress": 100,
+                    "step": "done",
+                    "message": f"定时采集：{stats.get('pages_crawled', 0)} 页 / {stats.get('findings', 0)} 发现",
+                    "stats": stats,
+                    "schedule_id": schedule_id,
+                    "topic_id": doc.get("topic_id"),
+                    "project_id": project_id,
+                    "domain": (doc.get("seeds") or [""])[0].split("/")[2] if len((doc.get("seeds") or [""])[0].split("/")) > 2 else "",
+                    "crawl_time_ms": int(float(stats.get("elapsed") or 0) * 1000),
+                    "created_at": started_at_iso,
+                    "finished_at": utcnow().isoformat(),
+                })
+            except Exception as e2:
+                logger.warning(f"persist schedule run failed: {e2}")
+            db.upsert("crawl_schedules", {
                 "id": schedule_id, "last_status": status, "last_run_at": utcnow(),
             })
 

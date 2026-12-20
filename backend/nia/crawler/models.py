@@ -34,6 +34,8 @@ class CrawlConfig:
     respect_robots: bool = field(default_factory=lambda: Config.CRAWL_RESPECT_ROBOTS)
     # v3：目标关键词（Agent/带指令任务传入），用于 frontier 相关性打分
     goal_keywords: set[str] = field(default_factory=set)
+    # 结构化提取字段 Schema（空 = 自由 JSON 提取）
+    output_schema: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -51,6 +53,8 @@ class FetchResult:
     truncated: bool = False
     # 该 URL 是否被 robots.txt 禁止
     blocked_by_robots: bool = False
+    # 分层错误类型：dns|proxy|tls|timeout|network|http|robots|security|redirect|too_large|unsupported_type
+    error_type: str = ""
 
 
 @dataclass
@@ -74,6 +78,9 @@ class Finding:
     title: str = ""
     data: dict = field(default_factory=dict)
     summary: str = ""
+    # 字段级证据片段（来自模型引用原句，供人工核对）
+    evidence: dict = field(default_factory=dict)
+    validation_errors: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -81,6 +88,8 @@ class Finding:
             "title": self.title,
             "data": self.data,
             "summary": self.summary,
+            "evidence": self.evidence,
+            "validation_errors": self.validation_errors,
         }
 
 
@@ -91,6 +100,8 @@ class PagePersistenceResult:
     data_id: str = ""
     stored: bool = False
     indexed: bool = False
+    # 异步索引模式：已落库并入队，索引尚未完成（不是失败）
+    index_pending: bool = False
     error: str = ""
 
 

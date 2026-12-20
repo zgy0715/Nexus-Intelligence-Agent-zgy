@@ -11,7 +11,7 @@ export interface RetrievalDebug {
 export interface SessionMessage extends ChatMessage {
   error?: string;
   notice?: string;
-  mode?: "rag" | "chat" | "error";
+  mode?: "rag" | "chat" | "error" | "insufficient";
   models?: { answer?: string };
   retrieval?: RetrievalDebug;
 }
@@ -31,9 +31,14 @@ export function mergeChatMessages(history: ChatMessage[], local: SessionMessage[
   return [...messages.values()].sort((a, b) => time(a) - time(b));
 }
 
-export function useChatSession(onSaved: () => void) {
+export function useChatSession(
+  onSaved: () => void,
+  options?: { sessionId?: string; knowledgeOnly?: boolean },
+) {
   const [messages, setMessages] = useState<SessionMessage[]>([]);
   const [streaming, setStreaming] = useState(false);
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
   const busyRef = useRef(false);
   const abortRef = useRef<(() => void) | null>(null);
   const activeRef = useRef<string | null>(null);
@@ -91,7 +96,10 @@ export function useChatSession(onSaved: () => void) {
         if (event.history_saved) savedRef.current();
       }
     };
-    abortRef.current = api.streamQuery(question, onEvent);
+    abortRef.current = api.streamQuery(question, onEvent, undefined, {
+      sessionId: optionsRef.current?.sessionId,
+      knowledgeOnly: optionsRef.current?.knowledgeOnly,
+    });
     return true;
   };
 

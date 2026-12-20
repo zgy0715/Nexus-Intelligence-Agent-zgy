@@ -1,0 +1,37 @@
+[
+  {
+    "id": "q1",
+    "question": "Example Domain 这个页面主要用来做什么？",
+    "expected_urls": ["https://example.com"],
+    "expected_keywords": ["example", "文档", "示例"],
+    "answerable": true
+  },
+  {
+    "id": "q2",
+    "question": "Example Domain 页面说明可以在什么场景使用，并且不需要申请许可？",
+    "expected_urls": ["https://example.com"],
+    "expected_keywords": ["许可", "permission", "文档", "documentation"],
+    "answerable": true
+  },
+  {
+    "id": "q3",
+    "question": "IANA 保留域名页面介绍了哪些保留域名？",
+    "expected_urls": ["https://www.iana.org/domains/reserved"],
+    "expected_keywords": ["IANA", "保留", "reserved", "example"],
+    "answerable": true
+  },
+  {
+    "id": "q4",
+    "question": "哪些域名由 IANA 特别保留用于文档示例？",
+    "expected_urls": ["https://www.iana.org/domains/reserved", "https://example.com"],
+    "expected_keywords": ["example", "保留", "reserved"],
+    "answerable": true
+  },
+  {
+    "id": "q5",
+    "question": "量子纠缠在 2026 年的最新实验进展是什么？",
+    "expected_urls": [],
+    "expected_keywords": [],
+    "answerable": false
+  }
+]

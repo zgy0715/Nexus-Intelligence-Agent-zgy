@@ -7,7 +7,12 @@
  * - 配置按分组展示（模型/Embedding/向量/基础设施/爬取与 Agent/RAG 参数）
  */
 
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { CheckCircle2, AlertCircle, Wifi, Rocket } from "lucide-react";
+import { toast } from "sonner";
+import type { DiagnoseResult } from "@/types";
+import { Input } from "@/components/ui/Input";
 import {
   Settings,
   RefreshCw,
@@ -25,6 +30,100 @@ import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { cn } from "@/lib/utils";
+
+function SetupGuide() {
+  const setupQuery = useQuery({ queryKey: ["setup-checklist"], queryFn: api.getSetupChecklist, retry: false });
+  const data = setupQuery.data;
+  return (
+    <Card className="mb-5 p-4">
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <Rocket className="h-4 w-4 text-brand" />
+        <h2 className="text-sm font-semibold text-foreground">首次配置引导</h2>
+        {data && (
+          <span className={cn(
+            "rounded-full border px-2 py-0.5 text-[10px]",
+            data.ready ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400" : "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400",
+          )}>
+            {data.ready ? "核心依赖就绪，可开始采集与问答" : "仍有未就绪项，请按提示处理"}
+          </span>
+        )}
+        {data && <span className="ml-auto font-mono text-[10px] text-muted-foreground">{data.mode} · v{data.version}</span>}
+      </div>
+      {setupQuery.isLoading ? <Skeleton className="h-28 w-full" /> : setupQuery.isError ? (
+        <p role="alert" className="text-sm text-destructive">配置检查加载失败，请确认后端服务可用。</p>
+      ) : (
+        <ul className="grid gap-2 md:grid-cols-2">
+          {(data?.items || []).map((item) => (
+            <li key={item.key} className="flex items-start gap-2 rounded-lg border border-border bg-secondary/20 p-2.5 text-xs">
+              {item.ok ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" /> : <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />}
+              <div className="min-w-0">
+                <p className="font-medium text-foreground">{item.label}</p>
+                <p className="mt-0.5 break-words text-muted-foreground">{item.detail}</p>
+                {!item.ok && item.hint && <p className="mt-0.5 text-amber-600 dark:text-amber-400">{item.hint}</p>}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="mt-3 flex justify-end">
+        <Button variant="outline" size="sm" onClick={() => setupQuery.refetch()}>
+          <RefreshCw className={cn("h-3.5 w-3.5", setupQuery.isFetching && "animate-spin")} /> 重新检查
+        </Button>
+      </div>
+    </Card>
+  );
+}
+
+function DiagnoseCard() {
+  const [url, setUrl] = useState("https://example.com");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<DiagnoseResult | null>(null);
+  const [error, setError] = useState("");
+  const run = async () => {
+    if (!url.trim() || busy) return;
+    setBusy(true); setError(""); setResult(null);
+    try {
+      const res = await api.networkDiagnose(url.trim());
+      setResult(res);
+      if (res.ok) toast.success("网络链路正常");
+      else toast.error("网络诊断发现问题", { description: res.suggestion });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card className="mb-5 p-4">
+      <div className="mb-2 flex items-center gap-2">
+        <Wifi className="h-4 w-4 text-brand" />
+        <h2 className="text-sm font-semibold text-foreground">网络诊断</h2>
+        <span className="text-xs text-muted-foreground">按层检查 URL 安全校验 / DNS / TCP / TLS / HTTP / 代理</span>
+      </div>
+      <div className="flex gap-2">
+        <Input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com" aria-label="诊断目标URL" className="h-9 font-mono text-xs" />
+        <Button size="sm" onClick={run} loading={busy}>开始诊断</Button>
+      </div>
+      {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
+      {result && (
+        <div className="mt-3 space-y-2">
+          <p className={cn("text-sm font-medium", result.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive")}>
+            {result.ok ? "链路正常" : `失败类型：${result.error_type} · ${result.suggestion}`}
+          </p>
+          <ul className="space-y-1 text-xs">
+            {result.layers.map((l) => (
+              <li key={l.layer} className="flex items-start gap-2">
+                <span className={cn("w-4 shrink-0 text-center font-mono", l.ok ? "text-emerald-500" : "text-destructive")}>{l.ok ? "✓" : "✗"}</span>
+                <span className="w-20 shrink-0 font-mono text-muted-foreground">{l.layer}</span>
+                <span className={l.ok ? "text-muted-foreground" : "text-destructive"}>{l.detail}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </Card>
+  );
+}
 
 function StatusCard({
   name,
@@ -177,6 +276,8 @@ export default function SettingsPage() {
         }
       />
 
+      <SetupGuide />
+      <DiagnoseCard />
       <Card className="mb-5 p-4 text-sm leading-relaxed">
         <p>这里展示当前生效的配置。请在后端环境变量或 backend/.env 中修改，重启后端后刷新此页。</p>
         <p className="mt-1 text-muted-foreground">MySQL：启动服务并配置 MYSQL_URL；Redis：启动服务并配置 REDIS_URL；主力模型：配置对应的 API Key 和地址。辅助模型可选。</p>

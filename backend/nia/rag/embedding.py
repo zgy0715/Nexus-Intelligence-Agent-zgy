@@ -117,40 +117,61 @@ class EmbeddingManager:
         return self._get_embeddings().embed_documents(texts)
 
     def chunk_text(self, text: str, chunk_size: int = 500, overlap: int = 50) -> list[str]:
-        """将长文本切分为重叠 chunks。保证 start 严格前进，杜绝死循环。"""
-        if not text:
-            return []
-        # overlap 必须严格小于 chunk_size，否则会退化成逐字符滑窗
-        chunk_size = max(int(chunk_size), 32)
-        overlap = min(max(int(overlap), 0), chunk_size // 2)
-        text = text.strip()
-        if not text:
-            return []
-        if len(text) <= chunk_size:
-            return [text]
+        """按标题/段落结构切分长文本，再按长度打包并保留少量重叠。"""
+        import re
 
+        if not text:
+            return []
+        chunk_size = max(int(chunk_size), 80)
+        overlap = min(max(int(overlap), 0), chunk_size // 4)
+        raw = text.replace("\r\n", "\n").strip()
+        if not raw:
+            return []
+        if len(raw) <= chunk_size:
+            return [raw]
+
+        # 1) 段落/标题边界：保留结构信息在块首
+        blocks: list[str] = []
+        for block in re.split(r"\n\s*\n+", raw):
+            block = block.strip()
+            if not block:
+                continue
+            if len(block) <= chunk_size:
+                blocks.append(block)
+                continue
+            # 超长段落按句子/换行切，再硬切兜底
+            parts = re.split(r"(?<=[。！？!?；;\n])", block)
+            buf = ""
+            for part in parts:
+                if not part:
+                    continue
+                if len(buf) + len(part) <= chunk_size:
+                    buf += part
+                else:
+                    if buf.strip():
+                        blocks.append(buf.strip())
+                    while len(part) > chunk_size:
+                        blocks.append(part[:chunk_size].strip())
+                        part = part[chunk_size:]
+                    buf = part
+            if buf.strip():
+                blocks.append(buf.strip())
+
+        # 2) 贪心打包（块间保留空行；带少量前块尾部重叠）
         chunks: list[str] = []
-        start = 0
-        n = len(text)
-        while start < n:
-            end = min(start + chunk_size, n)
-            # 在窗口后半段寻找句子边界，让切分更自然
-            if end < n:
-                window = text[start:end]
-                split = max(
-                    window.rfind("。"),
-                    window.rfind("！"),
-                    window.rfind("？"),
-                    window.rfind("\n"),
-                    window.rfind(". "),
-                    window.rfind(" "),
-                )
-                if split > chunk_size // 2:
-                    end = start + split + 1
-            chunk = text[start:end].strip()
-            if chunk:
-                chunks.append(chunk)
-            if end >= n:
-                break
-            start = max(end - overlap, start + 1)  # 关键：严格前进
-        return chunks
+        current = ""
+        for block in blocks:
+            sep = "\n\n" if current and not current.endswith("\n") else ""
+            if current and len(current) + len(sep) + len(block) > chunk_size:
+                chunks.append(current.strip())
+                tail = current[-overlap:].strip() if overlap else ""
+                current = (tail + "\n" + block) if tail else block
+                # 重叠后仍超长则独立成块
+                while len(current) > chunk_size + overlap:
+                    chunks.append(current[:chunk_size].strip())
+                    current = current[chunk_size:].strip()
+            else:
+                current += sep + block
+        if current.strip():
+            chunks.append(current.strip())
+        return [c for c in chunks if c]

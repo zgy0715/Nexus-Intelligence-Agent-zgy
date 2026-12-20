@@ -54,7 +54,7 @@ class RAGEngine:
 
     # ── 索引 ──────────────────────────────────────────────────────
 
-    def index_data(self, url: str, title: str, content: str, crawled_data_id: str) -> int:
+    def index_data(self, url: str, title: str, content: str, crawled_data_id: str, project_id: str = "default") -> int:
         """把一页内容切块并写入向量库 + BM25 索引。返回写入的块数。"""
         chunks = self._embedding_manager.chunk_text(content)
         written = 0
@@ -64,7 +64,7 @@ class RAGEngine:
             if embeddings is not None and len(embeddings) > 0:
                 self._vector_store.delete_vectors(crawled_data_id)
                 self._vector_store.add_vectors(
-                    crawled_data_id, chunks, embeddings, url=url, title=title
+                    crawled_data_id, chunks, embeddings, url=url, title=title, project_id=project_id
                 )
                 written = len(chunks)
         # BM25（文档级）：失败不影响向量路
@@ -75,6 +75,7 @@ class RAGEngine:
                 get_bm25_index().add(
                     crawled_data_id,
                     f"{title or ''}\n{content[:_BM25_DOC_CHARS]}",
+                    project_id=project_id,
                 )
             except Exception as e:
                 logger.debug(f"bm25 index add failed: {e}")
@@ -95,15 +96,15 @@ class RAGEngine:
 
     # ── 检索（同步，供线程池调用） ─────────────────────────────────
 
-    def retrieve(self, question: str) -> dict:
+    def retrieve(self, question: str, project_id: str | None = None) -> dict:
         """混合检索（纯同步路径，不做查询改写）。返回 {results, relevance, debug}。"""
         question = (question or "").strip()
         if not question:
             return {"results": [], "relevance": 0.0, "debug": {}}
         cand_k = max(1, Config.RAG_CANDIDATE_K)
-        return self._retrieve_sync(question, [question], cand_k, {"rewrite": 0})
+        return self._retrieve_sync(question, [question], cand_k, {"rewrite": 0}, project_id=project_id)
 
-    def _retrieve_sync(self, question: str, variants: list[str], cand_k: int, debug: dict) -> dict:
+    def _retrieve_sync(self, question: str, variants: list[str], cand_k: int, debug: dict, project_id: str | None = None) -> dict:
         # ── 向量路：原问题 + 改写变体并集（按文档取最高分） ──
         doc_scores: dict[str, float] = {}
         doc_meta: dict[str, dict] = {}
@@ -112,7 +113,7 @@ class RAGEngine:
                 qe = self._embedding_manager.embed_text(v)
                 if not qe:
                     continue
-                for r in self._vector_store.similarity_search(qe, top_k=cand_k):
+                for r in self._vector_store.similarity_search(qe, top_k=max(cand_k, 8), project_id=project_id):
                     cid = r["crawled_data_id"]
                     score = float(r.get("similarity_score", 0.0) or 0.0)
                     if cid not in doc_scores or score > doc_scores[cid]:
@@ -121,6 +122,7 @@ class RAGEngine:
                             "url": r.get("url", ""),
                             "title": r.get("title", ""),
                             "content_chunk": r.get("content_chunk", ""),
+                            "chunk_index": int(r.get("chunk_index") or 0),
                         }
         except Exception as e:
             logger.warning(f"vector retrieval failed: {e}")
@@ -135,7 +137,7 @@ class RAGEngine:
                 ensure_bm25_loaded()
                 merged: dict[str, float] = {}
                 for v in variants[:4]:
-                    for cid, score in get_bm25_index().search(v, top_k=cand_k):
+                    for cid, score in get_bm25_index().search(v, top_k=cand_k, project_id=project_id):
                         merged[cid] = max(merged.get(cid, 0.0), score)
                 bm25_hits = sorted(merged.items(), key=lambda x: x[1], reverse=True)[:cand_k]
             except Exception as e:
@@ -170,6 +172,7 @@ class RAGEngine:
                             "url": row.get("url", ""),
                             "title": row.get("title", ""),
                             "content_chunk": (row.get("content") or "")[:800],
+                            "chunk_index": 0,
                         }
             except Exception as e:
                 logger.debug(f"fill bm25-only docs failed: {e}")
@@ -195,7 +198,10 @@ class RAGEngine:
 
         # ── 阈值过滤：向量分达标保留；BM25 top-5 豁免（关键词精确召回的价值） ──
         threshold = float(Config.RAG_THRESHOLD)
+        max_per_source = max(1, int(getattr(Config, "RAG_MAX_PER_SOURCE", 2)))
         results = []
+        seen_snippets: set[str] = set()
+        url_hits: dict[str, int] = {}
         for cid in fused_ids:
             meta = doc_meta.get(cid)
             if not meta:
@@ -204,19 +210,32 @@ class RAGEngine:
             exempt = bm25_rank.get(cid, 10**9) < _BM25_EXEMPT_SLOTS
             if vscore < threshold and not exempt:
                 continue
+            url = meta.get("url", "")
+            if url_hits.get(url, 0) >= max_per_source:
+                continue
+            snippet = (meta.get("content_chunk") or "").strip()
+            dedupe_key = " ".join(snippet[:120].lower().split())
+            if dedupe_key and dedupe_key in seen_snippets:
+                continue
+            if dedupe_key:
+                seen_snippets.add(dedupe_key)
+            url_hits[url] = url_hits.get(url, 0) + 1
             results.append({
                 "crawled_data_id": cid,
-                "url": meta.get("url", ""),
+                "url": url,
                 "title": meta.get("title", ""),
-                "content_chunk": meta.get("content_chunk", ""),
+                "content_chunk": snippet,
+                "chunk_index": int(meta.get("chunk_index") or 0),
                 "similarity_score": round(min(1.0, max(0.0, vscore)), 4),
                 "bm25_rank": bm25_rank.get(cid, -1),
             })
+            if len(results) >= Config.RAG_TOP_K:
+                break
 
         relevance = max((r["similarity_score"] for r in results), default=0.0)
-        return {"results": results[: Config.RAG_TOP_K], "relevance": relevance, "debug": debug}
+        return {"results": results, "relevance": relevance, "debug": debug}
 
-    async def aretrieve(self, question: str) -> dict:
+    async def aretrieve(self, question: str, project_id: str | None = None) -> dict:
         """线程池包装（改写调用 aux LLM 是 async，在此统一编排）。"""
         question = (question or "").strip()
         if not question:
@@ -243,7 +262,7 @@ class RAGEngine:
         loop = asyncio.get_running_loop()
         cand_k = max(1, Config.RAG_CANDIDATE_K)
         return await loop.run_in_executor(
-            None, self._retrieve_sync, question, variants, cand_k, {"rewrite": len(variants) - 1}
+            None, self._retrieve_sync, question, variants, cand_k, {"rewrite": len(variants) - 1}, project_id
         )
 
     # ── 问答（同步兼容路径） ───────────────────────────────────────
@@ -268,12 +287,12 @@ class RAGEngine:
             "relevance": retrieval["relevance"],
         }
 
-    async def aquery(self, question: str, history: list[dict] | None = None) -> dict:
+    async def aquery(self, question: str, history: list[dict] | None = None, project_id: str | None = None) -> dict:
         question = (question or "").strip()
         if not question:
             return {"answer": "", "sources": [], "relevance": 0.0}
 
-        retrieval = await self.aretrieve(question)
+        retrieval = await self.aretrieve(question, project_id=project_id)
         results = retrieval["results"]
         if not results:
             return {"answer": "", "sources": [], "relevance": 0.0}
@@ -290,19 +309,46 @@ class RAGEngine:
 
     # ── 流式问答 ──────────────────────────────────────────────────
 
-    async def aquery_stream(self, question: str, history: list[dict] | None = None) -> AsyncGenerator[dict, None]:
+    async def aquery_stream(
+        self,
+        question: str,
+        history: list[dict] | None = None,
+        project_id: str | None = None,
+        knowledge_only: bool = False,
+    ) -> AsyncGenerator[dict, None]:
         """流式问答：sources → delta* → done。
 
         history 为最近若干轮对话消息，支持多轮追问。
-        检索无结果时降级为普通聊天流（mode=chat，无 sources）。
+        检索无结果时默认降级普通聊天（mode=chat）；knowledge_only=True 时不编造，
+        明确告知证据不足（mode=insufficient）并给出补救建议。
         """
         question = (question or "").strip()
         if not question:
             yield {"type": "error", "message": "问题不能为空"}
             return
 
-        retrieval = await self.aretrieve(question)
+        retrieval = await self.aretrieve(question, project_id=project_id)
         results = retrieval["results"]
+        if knowledge_only and results:
+            # 严格模式：仅保留向量分数达标的结果，或 BM25 精确命中前 3 的结果；
+            # 低相关度的“沾边”召回不会强行进入回答，交给证据不足分支。
+            strict = max(float(Config.RAG_THRESHOLD), float(getattr(Config, "RAG_STRICT_THRESHOLD", 0.42)))
+            results = [
+                r for r in results
+                if float(r.get("similarity_score") or 0.0) >= strict
+                or (0 <= int(r.get("bm25_rank", -1)) < 3)
+            ]
+        if not results and knowledge_only:
+            yield {
+                "type": "delta",
+                "text": (
+                    "当前知识库中没有找到与该问题足够相关的证据（未命中任何文档）。"
+                    "建议：1）先在当前项目中采集相关来源；2）换用更具体的站点/主题关键词；"
+                    "3）关闭“仅基于知识库”让模型直接回答。"
+                ),
+            }
+            yield {"type": "done", "mode": "insufficient"}
+            return
         mode = "rag" if results else "chat"
         messages = (
             _build_messages(_build_context(results), question, history)
@@ -348,10 +394,10 @@ class RAGEngine:
 
     # ── 异步包装（供 FastAPI 路由使用） ────────────────────────────
 
-    async def aindex_data(self, url: str, title: str, content: str, crawled_data_id: str) -> int:
+    async def aindex_data(self, url: str, title: str, content: str, crawled_data_id: str, project_id: str = "default") -> int:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            None, self.index_data, url, title, content, crawled_data_id
+            None, self.index_data, url, title, content, crawled_data_id, project_id
         )
 
 
@@ -393,12 +439,16 @@ def _collect_sources(results: list[dict]) -> list[dict]:
             continue
         seen.add(cid)
         snippet = result["content_chunk"]
-        if len(snippet) > 200:
-            snippet = snippet[:200] + "..."
+        if len(snippet) > 400:
+            snippet = snippet[:400] + "..."
         sources.append({
             "url": result["url"],
             "title": result["title"],
             "content_snippet": snippet,
+            "snippet": snippet[:200],
+            "crawled_data_id": cid,
+            "chunk_index": int(result.get("chunk_index") or 0),
+            "score": float(result.get("similarity_score") or 0.0),
         })
     return sources
 

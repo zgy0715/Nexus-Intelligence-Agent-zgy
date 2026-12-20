@@ -18,15 +18,17 @@ from typing import AsyncGenerator
 from urllib.parse import urljoin, urlparse
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from nia.utils.config import Config
 from nia.utils.timeutil import utcnow
 from nia.utils.url_safety import is_safe_url
 from nia.api.prerequisites import require_llm_configured
+from nia.api.projects import resolve_project_id, require_project
 from nia.crawler.models import PagePersistenceResult
+from nia.services import slots, task_registry
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,7 @@ class CrawlRequest(BaseModel):
     instruction: str = Field(min_length=1, max_length=2000)
     use_js: bool = False
     retry_of: str | None = Field(default=None, max_length=64)  # 任务中心重试创建时记录原任务
+    project_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("url")
     @classmethod
@@ -184,12 +187,15 @@ def _sync_fetch(url: str, use_js: bool) -> str:
         return data.get("html", "") or ""
 
     max_bytes = Config.CRAWL_MAX_CONTENT_BYTES
-    with httpx.Client(
-        timeout=httpx.Timeout(Config.CRAWL_REQUEST_TIMEOUT, connect=10.0),
-        follow_redirects=False,
-        trust_env=False,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-    ) as client:
+    client_kwargs: dict = {
+        "timeout": httpx.Timeout(Config.CRAWL_REQUEST_TIMEOUT, connect=10.0),
+        "follow_redirects": False,
+        "trust_env": False,
+        "headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+    }
+    if Config.CRAWL_PROXY_URL:
+        client_kwargs["proxy"] = Config.CRAWL_PROXY_URL
+    with httpx.Client(**client_kwargs) as client:
         current = url
         for _ in range(5):
             # 流式读取：先看 Content-Length，再按上限截断，避免大文件/解压炸弹整页进内存
@@ -231,7 +237,12 @@ def _sync_fetch(url: str, use_js: bool) -> str:
         raise RuntimeError("重定向次数过多")
 
 
-def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool) -> None:
+def _check_cancel(task_id: str) -> None:
+    if (_tasks.get(task_id) or {}).get("cancel_requested"):
+        raise CrawlCancelled("任务已被取消")
+
+
+def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool, project_id: str = "default") -> None:
     """同步执行爬取任务（在线程池中运行，不阻塞事件循环）。"""
     existing = _tasks.get(task_id) or {}
     result = {
@@ -240,6 +251,7 @@ def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool) -> None:
         "url": url,
         "instruction": instruction,
         "use_js": use_js,
+        "project_id": project_id,
         "retry_of": existing.get("retry_of"),
         "status": "running",
         "progress": 0,
@@ -259,6 +271,7 @@ def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool) -> None:
         if not html_content:
             raise RuntimeError("Empty page content")
         _publish_progress(task_id, "fetch", 25, f"抓取完成，{len(html_content)} 字节")
+        _check_cancel(task_id)
 
         # Step 2: 解析 HTML
         _publish_progress(task_id, "parse", 30, "正在解析页面结构...")
@@ -280,6 +293,7 @@ def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool) -> None:
         if len(text_content) > 10000:
             text_content = text_content[:10000]
         _publish_progress(task_id, "parse", 40, f"解析完成，标题: {title or '(无)'}")
+        _check_cancel(task_id)
 
         # Step 3: AI 提取
         extracted_data: dict = {}
@@ -316,12 +330,13 @@ def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool) -> None:
                 _publish_progress(task_id, "ai", 80, f"AI 提取失败: {str(e)[:100]}")
                 extraction_method = "failed"
 
+        _check_cancel(task_id)
         # Step 4: 存入 MySQL
         _publish_progress(task_id, "store", 85, "保存到数据库...")
         data_id = str(uuid.uuid4())
         domain = urlparse(url).netloc
         new_hash = _content_hash(text_content)
-        changed_from = _detect_change(url, text_content, new_hash)
+        changed_from = _detect_change(url, text_content, new_hash, project_id, task_id)
         try:
             _get_db().insert("crawled_data", {
                 "id": data_id,
@@ -334,21 +349,31 @@ def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool) -> None:
                 "extraction_method": extraction_method,
                 "dom_hash": new_hash,
                 "metadata": {"task_id": task_id, **({"changed_from": changed_from} if changed_from else {})},
+                "project_id": project_id,
+                "index_status": "pending",
                 "created_at": utcnow(),
             })
             data_stored = True
         except Exception as e:
             logger.error(f"MySQL insert failed: {e}")
 
-        # Step 5: RAG 索引（失败不影响主流程；只有真的存进库才索引）
+        # Step 5: RAG 索引（异步队列或同步回退；只有真的存进库才索引）
         if data_stored:
-            _publish_progress(task_id, "index", 90, "构建语义索引...")
+            _publish_progress(task_id, "index", 90, "建立检索索引...")
             try:
-                from nia.rag.rag_engine import get_rag_engine
+                if Config.INDEX_ASYNC:
+                    from nia.services.indexing import get_index_service
 
-                get_rag_engine().index_data(
-                    url=url, title=title, content=text_content, crawled_data_id=data_id
-                )
+                    get_index_service().enqueue(data_id)
+                    _publish_progress(task_id, "index", 92, "已加入异步索引队列")
+                else:
+                    from nia.rag.rag_engine import get_rag_engine
+
+                    get_rag_engine().index_data(
+                        url=url, title=title, content=text_content, crawled_data_id=data_id,
+                        project_id=project_id,
+                    )
+                    _get_db().upsert("crawled_data", {"id": data_id, "index_status": "indexed", "indexed_at": utcnow()})
             except Exception as e:
                 logger.warning(f"RAG indexing failed: {e}")
                 _publish_progress(task_id, "index", 92, f"语义索引跳过: {str(e)[:100]}")
@@ -367,6 +392,17 @@ def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool) -> None:
             "finished_at": utcnow().isoformat(),
         })
 
+    except CrawlCancelled as e:
+        logger.info(f"Crawl {task_id} cancelled: {e}")
+        result.update({
+            "status": "cancelled",
+            "error": "",
+            "progress": 80,
+            "step": "cancelled",
+            "message": "任务已取消",
+            "finished_at": utcnow().isoformat(),
+        })
+        _publish_progress(task_id, "cancelled", 80, "任务已取消", status="cancelled")
     except Exception as e:
         logger.error(f"Crawl failed: {e}")
         result.update({
@@ -380,6 +416,7 @@ def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool) -> None:
         _publish_progress(task_id, "error", 100, f"失败: {str(e)[:200]}", status="failed")
 
     _save_task(result)
+    task_registry.update_status(task_id, result.get("status", "failed"), result.get("error", ""))
 
 
 # 线程池 future 的强引用（否则可能被 GC 掉，且无法观测失败）
@@ -388,6 +425,7 @@ _crawl_futures: set = set()
 
 def _crawl_done(fut) -> None:
     _crawl_futures.discard(fut)
+    slots.release()
     exc = fut.exception()
     if exc is not None:
         logger.error(f"crawl task crashed: {exc}")
@@ -398,8 +436,10 @@ def _crawl_done(fut) -> None:
 
 @router.get("/results")
 async def get_crawl_results(
+    request: Request,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    project_id: str | None = Query(None),
 ):
     """获取爬取结果列表（从 MySQL 分页查询）。
 
@@ -408,7 +448,8 @@ async def get_crawl_results(
     """
     try:
         db = _get_db()
-        filters = {"status": ["completed", "failed"]}
+        pid = resolve_project_id(request, project_id)
+        filters = {"status": ["completed", "failed"], "project_id": pid}
         total = db.count("crawl_tasks", filters=filters)
         results = db.list("crawl_tasks", filters=filters, order_by="created_at", limit=page_size, offset=(page - 1) * page_size, exclude=("history",))
         return {
@@ -423,10 +464,16 @@ async def get_crawl_results(
 
 
 @router.post("")
-async def create_crawl_task(req: CrawlRequest):
+async def create_crawl_task(req: CrawlRequest, request: Request = None):
     """提交爬取任务（异步后台执行，立即返回 task_id）"""
-    if _active_tasks() >= Config.MAX_CONCURRENT_CRAWLS:
-        raise HTTPException(429, f"同时运行的爬取任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
+    project_id = require_project(resolve_project_id(request, req.project_id))
+    req.project_id = project_id
+    idem_key = request.headers.get("idempotency-key") if request is not None else None
+    existing = task_registry.lookup("single", idem_key)
+    if existing:
+        return task_registry._response_of(existing)
+    if not slots.try_acquire():
+        raise HTTPException(429, f"同时运行的任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
 
     task_id = str(uuid.uuid4())
     task = {
@@ -436,6 +483,7 @@ async def create_crawl_task(req: CrawlRequest):
         "instruction": req.instruction,
         "use_js": req.use_js,
         "retry_of": req.retry_of,
+        "project_id": project_id,
         "status": "queued",
         "progress": 0,
         "step": "",
@@ -447,13 +495,23 @@ async def create_crawl_task(req: CrawlRequest):
     cycle = asyncio.get_running_loop()
     global _main_loop
     _main_loop = cycle
+    response = {"task_id": task_id, "status": "queued", "message": "任务已提交，正在后台执行", "project_id": project_id}
+    dup = task_registry.register(task_id, "single", project_id, idem_key, response, status="running")
+    if dup:
+        _tasks.pop(task_id, None)
+        slots.release()
+        return dup
     # 先落库：刷新/重启后任务中心仍能看到它（无运行实例时标记为已中断）
     await cycle.run_in_executor(None, _persist_task_row, task)
-    fut = cycle.run_in_executor(None, _do_crawl, task_id, req.url, req.instruction, req.use_js)
+    try:
+        fut = cycle.run_in_executor(None, _do_crawl, task_id, req.url, req.instruction, req.use_js, project_id)
+    except Exception:
+        slots.release()
+        raise
     _crawl_futures.add(fut)
     fut.add_done_callback(_crawl_done)
     _gc_tasks()
-    return {"task_id": task_id, "status": "queued", "message": "任务已提交，正在后台执行"}
+    return response
 
 
 @router.get("/{task_id}/progress")
@@ -535,6 +593,10 @@ async def delete_task(task_id: str):
         data_ids.update(r[0] for r in rows)
 
         deleted = db.delete("crawl_tasks", filters={"task_id": task_id})
+        try:
+            db.delete("task_queue", filters={"id": task_id})
+        except Exception:
+            pass
         if not data_ids and doc.get("url"):
             # 旧数据兜底：按 URL 关联
             with db.engine.connect() as conn:
@@ -582,6 +644,9 @@ async def delete_task(task_id: str):
 
 
 class BatchCrawlRequest(BaseModel):
+    # 外部协议仍用 "schema"（alias），内部改名为 field_schema 以避开
+    # BaseModel.schema() 冲突导致的 Pydantic 启动警告。
+    model_config = ConfigDict(populate_by_name=True)
     seeds: list[str]
     instruction: str = Field("", max_length=2000)
     use_js: bool = False
@@ -589,6 +654,9 @@ class BatchCrawlRequest(BaseModel):
     max_pages: int = Field(20, ge=1, le=500)
     same_domain_only: bool = True
     retry_of: str | None = Field(default=None, max_length=64)  # 任务中心重试创建时记录原任务
+    project_id: str | None = Field(default=None, max_length=64)
+    # 结构化字段 Schema：[{name,type,required,description,example}]
+    field_schema: list[dict] = Field(default_factory=list, alias="schema")
 
     @field_validator("seeds")
     @classmethod
@@ -607,14 +675,19 @@ def _content_hash(content: str) -> str:
     return hashlib.sha1((content or "").encode("utf-8", "ignore")).hexdigest()
 
 
-def _detect_change(page_url: str, content: str, new_hash: str) -> str:
-    """与同 URL 历史版本比对；内容变化时写 data_versions，返回旧数据 id（无变化返回空串）。"""
+def _detect_change(
+    page_url: str, content: str, new_hash: str, project_id: str = "default", task_id: str = ""
+) -> str:
+    """与同项目同 URL 历史版本比对；内容变化时写 data_versions，返回旧数据 id。"""
     if not content:
         return ""
     try:
         db = _get_db()
-        # 取同 URL 的最新版本比对（db.get 无序，可能拿到旧版本导致版本链错乱）
-        latest = db.list("crawled_data", filters={"url": page_url}, order_by="created_at", limit=1)
+        # 取同项目同 URL 的最新版本比对（跨项目不互相比较）
+        latest = db.list(
+            "crawled_data", filters={"url": page_url, "project_id": project_id},
+            order_by="created_at", limit=1, exclude=("raw_html",),
+        )
         prev = latest[0] if latest else None
         if not prev or not prev.get("dom_hash") or prev["dom_hash"] == new_hash:
             return ""
@@ -626,6 +699,8 @@ def _detect_change(page_url: str, content: str, new_hash: str) -> str:
             "old_value": (prev.get("content") or "")[:2000],
             "new_value": content[:2000],
             "version_number": versions + 1,
+            "project_id": project_id,
+            "task_id": task_id,
             "created_at": utcnow(),
         })
         logger.info(f"site change detected: {page_url} (v{versions + 1})")
@@ -643,6 +718,7 @@ def _persist_page(
     task_id: str = "",
     method: str = "batch",
     parent_url: str = "",
+    project_id: str = "default",
 ) -> PagePersistenceResult:
     """把抓取到的页面存入 crawled_data 并建立 RAG 索引（同步，executor 中调用）。
 
@@ -652,7 +728,7 @@ def _persist_page(
     """
     data_id = str(uuid.uuid4())
     new_hash = _content_hash(content)
-    changed_from = _detect_change(page_url, content, new_hash)
+    changed_from = _detect_change(page_url, content, new_hash, project_id, task_id)
     metadata: dict = {}
     if task_id:
         metadata["task_id"] = task_id
@@ -672,18 +748,38 @@ def _persist_page(
             "extraction_method": method,
             "dom_hash": new_hash,
             "metadata": metadata,
+            "project_id": project_id,
+            "index_status": "pending",
             "created_at": utcnow(),
         })
     except Exception as e:
         logger.warning(f"persist batch page failed: {e}")
         return PagePersistenceResult(error="页面未保存：数据库不可用，请检查 MySQL 后重试")
-    # 入库成功即建索引（失败仅告警，不影响爬取主流程）
+    # 入库成功：异步索引（默认）或同步回退
+    if Config.INDEX_ASYNC:
+        try:
+            from nia.services.indexing import get_index_service
+
+            get_index_service().enqueue(data_id)
+            return PagePersistenceResult(data_id=data_id, stored=True, index_pending=True)
+        except Exception as e:
+            logger.warning(f"enqueue index failed for {page_url}: {e}")
     try:
         from nia.rag.rag_engine import get_rag_engine
 
-        get_rag_engine().index_data(url=page_url, title=title, content=content, crawled_data_id=data_id)
+        get_rag_engine().index_data(
+            url=page_url, title=title, content=content, crawled_data_id=data_id, project_id=project_id
+        )
+        try:
+            _get_db().upsert("crawled_data", {"id": data_id, "index_status": "indexed", "indexed_at": utcnow()})
+        except Exception:
+            pass
     except Exception as e:
         logger.warning(f"batch page RAG indexing failed for {page_url}: {e}")
+        try:
+            _get_db().upsert("crawled_data", {"id": data_id, "index_status": "failed", "index_error": str(e)[:500]})
+        except Exception:
+            pass
         return PagePersistenceResult(data_id=data_id, stored=True, error="正文已保存，但检索索引构建失败；修复模型后可重建索引")
     return PagePersistenceResult(data_id=data_id, stored=True, indexed=True)
 
@@ -691,15 +787,16 @@ def _persist_page(
 class PageSink:
     """按本次任务主键保存字段，避免覆盖其它任务抓到的同 URL 记录。"""
 
-    def __init__(self, task_id: str, method: str):
+    def __init__(self, task_id: str, method: str, project_id: str = "default"):
         self.task_id = task_id
         self.method = method
+        self.project_id = project_id
         self.page_ids: dict[str, str] = {}
 
     async def on_page(self, page) -> PagePersistenceResult:
         result = await asyncio.to_thread(
             _persist_page, page.url, page.title, page.text, page.html,
-            self.task_id, self.method, page.parent_url,
+            self.task_id, self.method, page.parent_url, self.project_id,
         )
         if result.stored:
             self.page_ids[page.url] = result.data_id
@@ -713,10 +810,28 @@ class PageSink:
         def _update():
             db = _get_db()
             table = db.table("crawled_data")
+            has_meta = "metadata" in table.c
+            has_method = "extraction_method" in table.c
             with db.engine.begin() as conn:
-                result = conn.execute(
-                    table.update().where(table.c.id == data_id).values(extracted_data=finding.data)
-                )
+                row = conn.execute(table.select().where(table.c.id == data_id)).mappings().first()
+                if not row:
+                    raise RuntimeError("页面记录已不存在")
+                values = {"extracted_data": finding.data}
+                if finding.data and has_method:
+                    values["extraction_method"] = "ai"
+                if has_meta:
+                    meta = dict(row.get("metadata") or {})
+                    evidence = getattr(finding, "evidence", None)
+                    errors = getattr(finding, "validation_errors", None)
+                    summary = getattr(finding, "summary", "")
+                    if evidence:
+                        meta["extraction_evidence"] = evidence
+                    if errors:
+                        meta["validation_errors"] = errors
+                    if summary:
+                        meta["extraction_summary"] = summary
+                    values["metadata"] = meta
+                result = conn.execute(table.update().where(table.c.id == data_id).values(**values))
                 if not result.rowcount:
                     raise RuntimeError("页面记录已不存在")
 
@@ -748,13 +863,14 @@ async def _run_batch(task_id: str, req: "BatchCrawlRequest") -> None:
             raise CrawlCancelled()
         _batch_emit(task_id, ev)
 
-    sink = PageSink(task_id, "batch")
+    sink = PageSink(task_id, "batch", getattr(req, "project_id", None) or "default")
 
     cfg = CrawlConfig(
         max_depth=req.max_depth,
         max_pages=req.max_pages,
         same_domain_only=req.same_domain_only,
         use_js=req.use_js,
+        output_schema=list(req.field_schema or []),
     )
     status = "failed"
     stats: dict = {}
@@ -800,6 +916,8 @@ async def _run_batch(task_id: str, req: "BatchCrawlRequest") -> None:
                 "max_pages": req.max_pages,
                 "same_domain_only": req.same_domain_only,
                 "retry_of": req.retry_of,
+                "project_id": getattr(req, "project_id", None) or "default",
+                "schema": list(getattr(req, "schema", None) or []),
                 "status": status,
                 "progress": 100,
                 "step": "done",
@@ -815,15 +933,23 @@ async def _run_batch(task_id: str, req: "BatchCrawlRequest") -> None:
             await asyncio.get_running_loop().run_in_executor(None, _persist_task)
         except Exception as e:
             logger.warning(f"persist batch task failed: {e}")
+        task_registry.update_status(task_id, status, (stats or {}).get("error", ""))
+        slots.release()
 
 
 @router.post("/batch")
-async def create_batch_crawl(req: BatchCrawlRequest):
+async def create_batch_crawl(req: BatchCrawlRequest, request: Request = None):
     """并发批量 / 整站爬取，立即返回 task_id，进度经 /batch/{id}/stream 推送。"""
     if req.instruction.strip():
         require_llm_configured()
-    if _active_tasks() >= Config.MAX_CONCURRENT_CRAWLS:
-        raise HTTPException(429, f"同时运行的爬取任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
+    project_id = require_project(resolve_project_id(request, req.project_id))
+    req.project_id = project_id
+    idem_key = request.headers.get("idempotency-key") if request is not None else None
+    existing = task_registry.lookup("batch", idem_key)
+    if existing:
+        return task_registry._response_of(existing)
+    if not slots.try_acquire():
+        raise HTTPException(429, f"同时运行的任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
 
     task_id = str(uuid.uuid4())
     created_at = utcnow().isoformat()
@@ -838,6 +964,8 @@ async def create_batch_crawl(req: BatchCrawlRequest):
         "max_pages": req.max_pages,
         "same_domain_only": req.same_domain_only,
         "retry_of": req.retry_of,
+        "project_id": project_id,
+        "schema": list(req.field_schema or []),
         "status": "running",
         "progress": 0,
         "step": "start",
@@ -851,6 +979,7 @@ async def create_batch_crawl(req: BatchCrawlRequest):
         "dropped": 0,
         "seeds": req.seeds,
         "created_at": created_at,
+        "project_id": project_id,
         "config": {
             "seeds": list(req.seeds),
             "instruction": req.instruction,
@@ -859,8 +988,16 @@ async def create_batch_crawl(req: BatchCrawlRequest):
             "max_pages": req.max_pages,
             "same_domain_only": req.same_domain_only,
             "retry_of": req.retry_of,
+            "project_id": project_id,
+            "schema": list(req.field_schema or []),
         },
     }
+    response = {"task_id": task_id, "status": "running", "seeds": req.seeds, "project_id": project_id}
+    dup = task_registry.register(task_id, "batch", project_id, idem_key, response, status="running")
+    if dup:
+        _batches.pop(task_id, None)
+        slots.release()
+        return dup
     # 先落初始快照：刷新/重启后任务仍能在任务中心找到（无运行实例时标记为已中断）
     try:
         await asyncio.get_running_loop().run_in_executor(None, _get_db().upsert, "crawl_tasks", initial_doc)
@@ -875,7 +1012,7 @@ async def create_batch_crawl(req: BatchCrawlRequest):
         ]
         for tid in finished[: len(_batches) - 50]:
             _batches.pop(tid, None)
-    return {"task_id": task_id, "status": "running", "seeds": req.seeds}
+    return response
 
 
 @router.post("/batch/{task_id}/cancel")

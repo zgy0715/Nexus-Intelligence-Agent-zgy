@@ -23,6 +23,13 @@ import type {
   UnifiedTaskKind,
   UnifiedTaskStatus,
   TaskEventsResponse,
+  Project,
+  Topic,
+  TopicReportSummary,
+  TopicReportDetail,
+  SetupChecklist,
+  DiagnoseResult,
+  DataVersion,
 } from '@/types';
 import { apiErrorMessage, SSE_RECONNECTING_MESSAGE } from './errors';
 
@@ -31,18 +38,52 @@ const BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.repl
 // 可选鉴权：后端配置 API_AUTH_TOKEN 后，这里通过 VITE_API_TOKEN 提供 X-API-Token
 const API_TOKEN = import.meta.env.VITE_API_TOKEN as string | undefined;
 
+// 当前项目 / 知识库（个人版多主题隔离）：所有请求自动带 X-Project-Id
+let _projectId =
+  (typeof localStorage !== 'undefined' && localStorage.getItem('nia-project-id')) || '';
+
+export function getApiProjectId(): string {
+  return _projectId;
+}
+
+export function setApiProjectId(id: string): void {
+  _projectId = id || '';
+  if (typeof localStorage === 'undefined') return;
+  if (_projectId) localStorage.setItem('nia-project-id', _projectId);
+  else localStorage.removeItem('nia-project-id');
+}
+
 function authHeaders(): Record<string, string> {
-  return API_TOKEN ? { 'X-API-Token': API_TOKEN } : {};
+  const headers: Record<string, string> = {};
+  if (API_TOKEN) headers['X-API-Token'] = API_TOKEN;
+  if (_projectId) headers['X-Project-Id'] = _projectId;
+  return headers;
+}
+
+function appendQuery(path: string, params: Record<string, string | number | undefined>): string {
+  const [base = '', query = ''] = path.split('?');
+  const sp = new URLSearchParams(query);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== '') sp.set(k, String(v));
+  }
+  const qs = sp.toString();
+  return qs ? `${base}?${qs}` : base;
 }
 
 /**
  * SSE 端点的鉴权 URL。浏览器 EventSource 无法携带自定义请求头，
- * 后端（app.py api_token_guard）额外接受 ?token= 查询参数。
+ * 后端（app.py api_token_guard）额外接受 ?token= 查询参数；项目用 project_id 查询参数。
  */
 function sseUrl(path: string): string {
-  if (!API_TOKEN) return `${BASE_URL}${path}`;
-  const sep = path.includes('?') ? '&' : '?';
-  return `${BASE_URL}${path}${sep}token=${encodeURIComponent(API_TOKEN)}`;
+  return `${BASE_URL}${appendQuery(path, {
+    token: API_TOKEN || undefined,
+    project_id: _projectId || undefined,
+  })}`;
+}
+
+/** 生成一次提交的幂等键（重复提交/重试复用可避免重复创建任务） */
+export function newIdempotencyKey(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
 /** 通用 SSE 订阅（约定终止符 data: [DONE]）。返回清理函数。 */
@@ -69,8 +110,6 @@ function subscribeSSE<T>(
   };
   es.onerror = () => {
     if (finished) return;
-    // readyState=CONNECTING 表示浏览器会自动重连（服务端有心跳），
-    // 此时只是提示，不要立刻关闭长连接。
     if (es.readyState === EventSource.CONNECTING) {
       onError(SSE_RECONNECTING_MESSAGE);
       return;
@@ -86,8 +125,8 @@ function subscribeSSE<T>(
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE_URL}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
     ...options,
+    headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(options?.headers as Record<string, string> | undefined) },
   });
   if (!res.ok) {
     // 尽量还原后端返回的 detail 字段，而不是把整段 JSON 拼进消息
@@ -116,14 +155,16 @@ export interface BatchCrawlParams {
   max_depth?: number;
   max_pages?: number;
   same_domain_only?: boolean;
+  schema?: { name: string; type?: string; required?: boolean; description?: string; example?: string }[];
 }
 
 export const api = {
   // ── 自主 Agent ──────────────────────────────────────────────────
 
-  startAgent(params: AgentStartParams) {
-    return request<{ run_id: string; status: string; goal: string; seeds: string[] }>('/agent', {
+  startAgent(params: AgentStartParams, idempotencyKey?: string) {
+    return request<{ run_id: string; status: string; goal: string; seeds: string[]; deduplicated?: boolean }>('/agent', {
       method: 'POST',
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
       body: JSON.stringify(params),
     });
   },
@@ -153,9 +194,10 @@ export const api = {
 
   // ── 爬取 ────────────────────────────────────────────────────────
 
-  batchCrawl(params: BatchCrawlParams) {
-    return request<{ task_id: string; status: string; seeds: string[] }>('/crawl/batch', {
+  batchCrawl(params: BatchCrawlParams, idempotencyKey?: string) {
+    return request<{ task_id: string; status: string; seeds: string[]; deduplicated?: boolean }>('/crawl/batch', {
       method: 'POST',
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
       body: JSON.stringify(params),
     });
   },
@@ -187,6 +229,7 @@ export const api = {
     question: string,
     onEvent: (e: QueryStreamEvent) => void,
     signal?: AbortSignal,
+    opts?: { sessionId?: string; knowledgeOnly?: boolean },
   ): () => void {
     const controller = new AbortController();
     const onAbort = () => controller.abort();
@@ -198,7 +241,11 @@ export const api = {
         const res = await fetch(`${BASE_URL}/query/stream`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders() },
-          body: JSON.stringify({ question }),
+          body: JSON.stringify({
+            question,
+            session_id: opts?.sessionId || undefined,
+            knowledge_only: Boolean(opts?.knowledgeOnly),
+          }),
           signal: controller.signal,
         });
         if (!res.ok || !res.body) {
@@ -252,21 +299,38 @@ export const api = {
     return () => controller.abort();
   },
 
-  getQueryHistory(limit = 50) {
-    return request<{ history: ChatMessage[] }>(`/query/history?limit=${limit}`);
+  getQueryHistory(limit = 50, sessionId?: string) {
+    return request<{ history: ChatMessage[] }>(
+      appendQuery('/query/history', { limit, session_id: sessionId }),
+    );
   },
 
-  clearChatHistory() {
-    return request<{ message: string }>('/query/history', { method: 'DELETE' });
+  getQuerySessions() {
+    return request<{ sessions: { session_id: string; title: string; count: number; updated_at?: string }[] }>(
+      '/query/sessions',
+    );
+  },
+
+  clearChatHistory(sessionId?: string) {
+    return request<{ message: string }>(appendQuery('/query/history', { session_id: sessionId }), { method: 'DELETE' });
   },
 
   // ── 数据 ────────────────────────────────────────────────────────
 
-  getData(page: number, pageSize: number, search?: string, signal?: AbortSignal) {
-    const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
-    if (search) params.set('search', search);
+  getData(
+    page: number,
+    pageSize: number,
+    search?: string,
+    signal?: AbortSignal,
+    filters?: { domain?: string; indexStatus?: string; taskId?: string; since?: string; until?: string },
+  ) {
+    const params: Record<string, string | number | undefined> = {
+      page, page_size: pageSize, search: search || undefined,
+      domain: filters?.domain || undefined, index_status: filters?.indexStatus || undefined,
+      task_id: filters?.taskId || undefined, since: filters?.since || undefined, until: filters?.until || undefined,
+    };
     return request<{ total: number; page: number; page_size: number; data: CrawlResult[] }>(
-      `/data?${params}`,
+      appendQuery('/data', params),
       { signal },
     );
   },
@@ -277,7 +341,48 @@ export const api = {
 
   /** 知识库总览统计（数据浏览页顶部卡片） */
   getDataStats() {
-    return request<{ total: number; domains: number; chars: number; latest: string | null }>('/data/stats');
+    return request<{
+      total: number; domains: number; chars: number; latest: string | null;
+      index?: { indexed: number; failed: number; pending: number };
+    }>('/data/stats');
+  },
+
+  previewExport(filters: { search?: string; domain?: string; indexStatus?: string; taskId?: string } = {}) {
+    return request<{ total: number; max_rows: number; too_large: boolean }>(
+      appendQuery('/data/export/preview', {
+        search: filters.search || undefined, domain: filters.domain || undefined,
+        index_status: filters.indexStatus || undefined, task_id: filters.taskId || undefined,
+      }),
+    );
+  },
+
+  getDataVersions(dataId: string) {
+    return request<{ data_id: string; versions: DataVersion[] }>(`/data/${encodeURIComponent(dataId)}/versions`);
+  },
+
+  patchExtracted(dataId: string, extractedData: Record<string, unknown>, note = '') {
+    return request<CrawlResult>(`/data/${encodeURIComponent(dataId)}/extracted`, {
+      method: 'PATCH',
+      body: JSON.stringify({ extracted_data: extractedData, note }),
+    });
+  },
+
+  reextractData(dataId: string, instruction?: string) {
+    return request<{ data_id: string; extracted_data: Record<string, unknown>; evidence: Record<string, string>; validation_errors: string[] }>(
+      `/data/${encodeURIComponent(dataId)}/reextract`,
+      { method: 'POST', body: JSON.stringify(instruction ? { instruction } : {}) },
+    );
+  },
+
+  reindexData(dataId: string) {
+    return request<{ data_id: string; index_status: string; message: string }>(
+      `/data/${encodeURIComponent(dataId)}/reindex`,
+      { method: 'POST' },
+    );
+  },
+
+  reindexFailed() {
+    return request<{ queued: number }>('/data/reindex-failed', { method: 'POST' });
   },
 
   // ── 任务中心（统一 Agent / 批量 / 单页任务） ──────────────────────
@@ -377,9 +482,15 @@ export const api = {
 
   // ── 导出 ────────────────────────────────────────────────────────
 
-  /** 数据全量导出下载地址（带鉴权 token，如已配置） */
-  dataExportUrl(format: 'json' | 'csv'): string {
-    return sseUrl(`/data/export?format=${format}`);
+  /** 数据导出下载地址（按筛选条件；带鉴权 token 与项目） */
+  dataExportUrl(
+    format: 'json' | 'csv',
+    filters: { search?: string; domain?: string; indexStatus?: string; taskId?: string } = {},
+  ): string {
+    return sseUrl(appendQuery(`/data/export?format=${format}`, {
+      search: filters.search || undefined, domain: filters.domain || undefined,
+      index_status: filters.indexStatus || undefined, task_id: filters.taskId || undefined,
+    }));
   },
 
   // ── 设置 ────────────────────────────────────────────────────────
@@ -390,5 +501,87 @@ export const api = {
 
   getServiceStatus() {
     return request<ServiceStatus>('/settings/status');
+  },
+
+  getSetupChecklist() {
+    return request<SetupChecklist>('/settings/setup');
+  },
+
+  networkDiagnose(url: string) {
+    return request<DiagnoseResult>('/settings/network-diagnose', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    });
+  },
+
+  // ── 项目 / 知识库 ──────────────────────────────────────────────
+
+  listProjects() {
+    return request<{ projects: Project[]; default_id: string; counts?: Record<string, number> }>('/projects');
+  },
+
+  createProject(name: string, description = '') {
+    return request<Project>('/projects', { method: 'POST', body: JSON.stringify({ name, description }) });
+  },
+
+  updateProject(id: string, patch: { name?: string; description?: string }) {
+    return request<Project>(`/projects/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  deleteProject(id: string) {
+    return request<{ message: string }>(`/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  // ── 主题订阅 ───────────────────────────────────────────────────
+
+  listTopics() {
+    return request<{ topics: Topic[] }>('/topics');
+  },
+
+  createTopic(payload: {
+    name: string; description?: string; sources: string[]; keywords?: string[];
+    interval_minutes?: number; max_pages?: number; max_depth?: number;
+    report_template?: string; enabled?: boolean;
+  }) {
+    return request<Topic>('/topics', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  updateTopic(id: string, patch: Partial<{
+    name: string; description: string; sources: string[]; keywords: string[];
+    interval_minutes: number; max_pages: number; max_depth: number;
+    report_template: string; enabled: boolean;
+  }>) {
+    return request<Topic>(`/topics/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+  },
+
+  deleteTopic(id: string) {
+    return request<{ message: string }>(`/topics/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  runTopic(id: string) {
+    return request<{ message: string; task_id: string; schedule_id: string }>(
+      `/topics/${encodeURIComponent(id)}/run`,
+      { method: 'POST' },
+    );
+  },
+
+  listTopicReports(topicId: string) {
+    return request<{ reports: TopicReportSummary[] }>(`/topics/${encodeURIComponent(topicId)}/reports`);
+  },
+
+  getTopicReport(topicId: string, reportId: string) {
+    return request<TopicReportDetail>(`/topics/${encodeURIComponent(topicId)}/reports/${encodeURIComponent(reportId)}`);
+  },
+
+  topicReportExportUrl(topicId: string, reportId: string, format: 'md' | 'json' = 'md') {
+    return sseUrl(`/topics/${encodeURIComponent(topicId)}/reports/${encodeURIComponent(reportId)}/export?format=${format}`);
+  },
+
+  /** 统一取消任务（Agent / 批量 / 单页） */
+  cancelTask(taskId: string) {
+    return request<{ message: string; status: string }>(`/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' });
   },
 };

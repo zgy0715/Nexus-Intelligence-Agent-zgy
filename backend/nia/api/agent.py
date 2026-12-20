@@ -18,7 +18,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -30,6 +30,8 @@ from nia.utils.config import Config
 from nia.utils.timeutil import utcnow
 from nia.utils.url_safety import is_safe_url
 from nia.api.prerequisites import require_llm_configured
+from nia.api.projects import resolve_project_id, require_project
+from nia.services import slots, task_registry
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +54,7 @@ class AgentRun:
     finished: bool = False
     notify: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
+    registered_status: bool = False
 
 
 _runs: dict[str, AgentRun] = {}
@@ -188,6 +191,7 @@ class AgentRequest(BaseModel):
     max_depth: int | None = Field(default=None, ge=0, le=5)
     use_js: bool = False
     retry_of: str | None = Field(default=None, max_length=64)  # 由任务中心重试创建时记录原任务
+    project_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("goal")
     @classmethod
@@ -258,10 +262,12 @@ async def _runner(run_id: str) -> None:
             page.html,
             run.state.run_id,
             "agent",
+            "",
+            run.state.project_id or "default",
         )
         if not result.stored:
             run.state.storage_errors += 1
-        elif not result.indexed:
+        elif not result.indexed and not result.index_pending:
             run.state.index_errors += 1
         if result.error:
             _emit(run, AgentEvent("observation", {
@@ -289,6 +295,10 @@ async def _runner(run_id: str) -> None:
         except Exception as e:
             logger.warning(f"persist agent run failed: {e}")
         _emit(run, AgentEvent(AgentEventType.EOF, {}))
+        if not run.registered_status:
+            task_registry.update_status(run.state.run_id, run.state.status or "failed", run.state.error or "")
+            slots.release()
+            run.registered_status = True
 
 
 def _gc_runs() -> None:
@@ -316,14 +326,20 @@ def _sse_frame(payload: dict) -> str:
 
 
 @router.post("")
-async def start_agent(req: AgentRequest):
-    """启动一个自主爬取 Agent，立即返回 run_id。"""
+async def start_agent(req: AgentRequest, request: Request = None):
+    """启动一个自主爬取 Agent，立即返回 run_id（支持 Idempotency-Key 防重复）。"""
     require_llm_configured()
-    if _active_runs() >= Config.MAX_CONCURRENT_CRAWLS:
-        raise HTTPException(429, f"同时运行的 Agent 任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
+    project_id = require_project(resolve_project_id(request, req.project_id))
+    req.project_id = project_id
+    idem_key = request.headers.get("idempotency-key") if request is not None else None
+    existing = task_registry.lookup("agent", idem_key)
+    if existing:
+        return task_registry._response_of(existing)
+    if not slots.try_acquire():
+        raise HTTPException(429, f"同时运行的任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
 
     run_id = uuid.uuid4().hex
-    state = AgentState(run_id=run_id, goal=req.goal, seeds=req.seeds)
+    state = AgentState(run_id=run_id, goal=req.goal, seeds=req.seeds, project_id=project_id)
     if req.max_pages is not None:
         state.budget_pages = req.max_pages
     config = CrawlConfig(
@@ -338,9 +354,16 @@ async def start_agent(req: AgentRequest):
         "max_depth": config.max_depth,
         "use_js": req.use_js,
         "retry_of": req.retry_of,
+        "project_id": project_id,
     }
     run = AgentRun(state=state, config=config)
     _runs[run_id] = run
+    response = {"run_id": run_id, "status": "running", "goal": req.goal, "seeds": req.seeds, "project_id": project_id}
+    dup = task_registry.register(run_id, "agent", project_id, idem_key, response, status="running")
+    if dup:
+        _runs.pop(run_id, None)
+        slots.release()
+        return dup
     # 先落初始快照：刷新/重启后任务详情仍能找到它（无运行实例时显示为已中断）
     try:
         await asyncio.get_running_loop().run_in_executor(None, _persist_run, state, False)
@@ -348,7 +371,7 @@ async def start_agent(req: AgentRequest):
         logger.warning(f"persist initial agent run failed: {e}")
     run.task = asyncio.create_task(_runner(run_id))
     _gc_runs()
-    return {"run_id": run_id, "status": "running", "goal": req.goal, "seeds": req.seeds}
+    return response
 
 
 @router.get("/{run_id}/stream")
@@ -565,12 +588,17 @@ async def get_agent_run(run_id: str):
 
 
 @router.get("")
-async def list_agent_runs(limit: int = Query(20, ge=1, le=100)):
-    """最近的 Agent 运行记录。"""
+async def list_agent_runs(request: Request, limit: int = Query(20, ge=1, le=100)):
+    """最近的 Agent 运行记录（按当前项目隔离，与其它数据视图口径一致）。"""
+    project_id = resolve_project_id(request)
+    require_project(project_id)
     try:
         from nia.storage.database import get_db
 
-        return {"runs": get_db().list("agent_runs", order_by="created_at", limit=limit, exclude=("report", "findings"))}
+        return {"runs": get_db().list(
+            "agent_runs", filters={"project_id": project_id},
+            order_by="created_at", limit=limit, exclude=("report", "findings"),
+        )}
     except Exception as e:
         logger.warning(f"list agent runs failed: {e}")
         raise HTTPException(503, "无法读取历史运行，请检查 MySQL 连接后重试") from e

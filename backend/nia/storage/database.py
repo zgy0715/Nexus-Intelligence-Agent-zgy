@@ -39,20 +39,26 @@ def _table(name: str, *columns: Column) -> Table:
 
 
 _TABLES: dict[str, Table] = {
+    "projects": _table("projects", Column("id", String(64), primary_key=True), Column("name", String(255), nullable=False), Column("description", Text), Column("is_default", Boolean, default=False), Column("created_at", DateTime, index=True), Column("updated_at", DateTime)),
     "websites": _table("websites", Column("id", String(64), primary_key=True), Column("domain", String(512), index=True), Column("name", String(512)), Column("description", Text), Column("dom_signature", Text), Column("created_at", DateTime), Column("updated_at", DateTime)),
     "extraction_rules": _table("extraction_rules", Column("id", String(64), primary_key=True), Column("website_id", String(64), index=True), Column("field_name", String(255)), Column("selector_type", String(64)), Column("selector_value", Text), Column("css_selector", Text), Column("success_rate", Float), Column("created_at", DateTime), Column("updated_at", DateTime)),
-    "crawled_data": _table("crawled_data", Column("id", String(64), primary_key=True), Column("url", Text), Column("domain", String(512), index=True), Column("title", Text), Column("content", LONGTEXT), Column("raw_html", LONGTEXT), Column("extracted_data", JSON), Column("extraction_method", String(64)), Column("dom_hash", String(255)), Column("metadata", JSON), Column("created_at", DateTime, index=True)),
-    "crawl_tasks": _table("crawl_tasks", Column("task_id", String(64), primary_key=True), Column("url", Text), Column("instruction", Text), Column("use_js", Boolean), Column("status", String(32), index=True), Column("progress", Integer), Column("step", String(128)), Column("message", Text), Column("title", Text), Column("domain", String(512)), Column("extracted_data", JSON), Column("extraction_method", String(64)), Column("data_id", String(64)), Column("error", Text), Column("error_type", String(255)), Column("llm_calls", Integer), Column("llm_time_ms", Integer), Column("crawl_time_ms", Integer), Column("created_at", DateTime, index=True), Column("updated_at", DateTime)),
-    "chat_history": _table("chat_history", Column("id", String(64), primary_key=True), Column("role", String(32)), Column("content", Text), Column("sources", JSON), Column("created_at", DateTime, index=True)),
-    "agent_runs": _table("agent_runs", Column("run_id", String(64), primary_key=True), Column("goal", Text), Column("seeds", JSON), Column("status", String(32)), Column("report", Text), Column("findings", JSON), Column("pages_used", Integer), Column("steps_used", Integer), Column("created_at", DateTime, index=True)),
+    "crawled_data": _table("crawled_data", Column("id", String(64), primary_key=True), Column("url", Text), Column("domain", String(512), index=True), Column("title", Text), Column("content", LONGTEXT), Column("raw_html", LONGTEXT), Column("extracted_data", JSON), Column("extraction_method", String(64)), Column("dom_hash", String(255)), Column("metadata", JSON), Column("project_id", String(64), index=True), Column("index_status", String(32), index=True), Column("index_error", Text), Column("indexed_at", DateTime), Column("created_at", DateTime, index=True)),
+    "crawl_tasks": _table("crawl_tasks", Column("task_id", String(64), primary_key=True), Column("url", Text), Column("instruction", Text), Column("use_js", Boolean), Column("status", String(32), index=True), Column("progress", Integer), Column("step", String(128)), Column("message", Text), Column("title", Text), Column("domain", String(512)), Column("extracted_data", JSON), Column("extraction_method", String(64)), Column("data_id", String(64)), Column("error", Text), Column("error_type", String(255)), Column("llm_calls", Integer), Column("llm_time_ms", Integer), Column("crawl_time_ms", Integer), Column("project_id", String(64), index=True), Column("created_at", DateTime, index=True), Column("updated_at", DateTime)),
+    "chat_history": _table("chat_history", Column("id", String(64), primary_key=True), Column("role", String(32)), Column("content", Text), Column("sources", JSON), Column("project_id", String(64), index=True), Column("session_id", String(64), index=True), Column("created_at", DateTime, index=True)),
+    "agent_runs": _table("agent_runs", Column("run_id", String(64), primary_key=True), Column("goal", Text), Column("seeds", JSON), Column("status", String(32)), Column("report", Text), Column("findings", JSON), Column("pages_used", Integer), Column("steps_used", Integer), Column("project_id", String(64), index=True), Column("created_at", DateTime, index=True)),
     "task_logs": _table("task_logs", Column("id", String(64), primary_key=True), Column("url", Text), Column("spider_name", String(255)), Column("domain", String(512)), Column("status", String(32)), Column("llm_calls", Integer), Column("llm_time_ms", Integer), Column("crawl_time_ms", Integer), Column("error_type", String(255)), Column("error_message", Text), Column("created_at", DateTime, index=True)),
     "vector_data": _table("vector_data", Column("id", String(64), primary_key=True), Column("crawled_data_id", String(64), index=True), Column("chunk_index", Integer), Column("created_at", DateTime)),
-    "data_versions": _table("data_versions", Column("id", String(64), primary_key=True), Column("crawled_data_id", String(64), index=True), Column("field_name", String(255)), Column("old_value", Text), Column("new_value", Text), Column("version_number", Integer), Column("created_at", DateTime)),
-    "crawl_schedules": _table("crawl_schedules", Column("id", String(64), primary_key=True), Column("name", String(255)), Column("seeds", JSON), Column("instruction", Text), Column("interval_minutes", Integer), Column("max_depth", Integer), Column("max_pages", Integer), Column("same_domain_only", Boolean), Column("use_js", Boolean), Column("enabled", Boolean, index=True), Column("last_run_at", DateTime), Column("next_run_at", DateTime, index=True), Column("last_status", String(32)), Column("created_at", DateTime, index=True)),
+    "data_versions": _table("data_versions", Column("id", String(64), primary_key=True), Column("crawled_data_id", String(64), index=True), Column("field_name", String(255)), Column("old_value", Text), Column("new_value", Text), Column("version_number", Integer), Column("project_id", String(64), index=True), Column("task_id", String(64)), Column("created_at", DateTime)),
+    "crawl_schedules": _table("crawl_schedules", Column("id", String(64), primary_key=True), Column("name", String(255)), Column("seeds", JSON), Column("instruction", Text), Column("interval_minutes", Integer), Column("max_depth", Integer), Column("max_pages", Integer), Column("same_domain_only", Boolean), Column("use_js", Boolean), Column("enabled", Boolean, index=True), Column("last_run_at", DateTime), Column("next_run_at", DateTime, index=True), Column("last_status", String(32)), Column("project_id", String(64), index=True), Column("created_at", DateTime, index=True)),
+    "task_queue": _table("task_queue", Column("id", String(64), primary_key=True), Column("kind", String(32), index=True), Column("status", String(32), index=True), Column("project_id", String(64), index=True), Column("idempotency_key", String(160)), Column("attempt", Integer), Column("error", Text), Column("created_at", DateTime, index=True), Column("started_at", DateTime), Column("finished_at", DateTime), Column("updated_at", DateTime)),
+    "topics": _table("topics", Column("id", String(64), primary_key=True), Column("project_id", String(64), index=True), Column("name", String(255)), Column("description", Text), Column("sources", JSON), Column("keywords", JSON), Column("interval_minutes", Integer), Column("report_template", Text), Column("enabled", Boolean, index=True), Column("schedule_id", String(64)), Column("last_run_at", DateTime), Column("next_run_at", DateTime), Column("created_at", DateTime, index=True)),
+    "topic_reports": _table("topic_reports", Column("id", String(64), primary_key=True), Column("topic_id", String(64), index=True), Column("project_id", String(64), index=True), Column("task_id", String(64), index=True), Column("title", String(512)), Column("content", LONGTEXT), Column("stats", JSON), Column("created_at", DateTime, index=True)),
 }
 
-_KEYS = {"websites": "id", "extraction_rules": "id", "crawled_data": "id", "crawl_tasks": "task_id", "chat_history": "id", "agent_runs": "run_id", "task_logs": "id", "vector_data": "id", "data_versions": "id", "crawl_schedules": "id"}
+_KEYS = {"projects": "id", "websites": "id", "extraction_rules": "id", "crawled_data": "id", "crawl_tasks": "task_id", "chat_history": "id", "agent_runs": "run_id", "task_logs": "id", "vector_data": "id", "data_versions": "id", "crawl_schedules": "id", "task_queue": "id", "topics": "id", "topic_reports": "id"}
 Index("ix_crawled_data_url_prefix", _TABLES["crawled_data"].c.url, mysql_length=191)
+Index("ux_task_queue_idempotency", _TABLES["task_queue"].c.idempotency_key, unique=True)
+Index("ix_task_queue_status_created", _TABLES["task_queue"].c.status, _TABLES["task_queue"].c.created_at)
 
 
 def _normalize_value(key: str, value: Any) -> Any:
@@ -111,10 +117,45 @@ class DatabaseManager:
         with self.engine.connect() as conn:
             conn.execute(text("SELECT 1"))
 
+    def _migrate_columns(self) -> None:
+        """轻量结构迁移：为既有表补齐新增列并回填默认归属（无需删除数据）。"""
+        from sqlalchemy import inspect, text
+
+        inspector = inspect(self.engine)
+        existing_tables = set(inspector.get_table_names())
+        for name, table in _TABLES.items():
+            if name not in existing_tables:
+                continue
+            have = {c["name"] for c in inspector.get_columns(name)}
+            for column in table.columns:
+                if column.name in have:
+                    continue
+                col_type = column.type.compile(dialect=self.engine.dialect)
+                ddl = f"ALTER TABLE `{name}` ADD COLUMN `{column.name}` {col_type} NULL"
+                with self.engine.begin() as conn:
+                    conn.execute(text(ddl))
+                logger.info("schema migrate: %s.%s added", name, column.name)
+        # 旧数据归属默认项目
+        if "projects" in _TABLES:
+            with self.engine.begin() as conn:
+                conn.execute(text(
+                    "INSERT IGNORE INTO projects (id, name, description, is_default, created_at, updated_at) "
+                    "VALUES ('default', '默认知识库', '历史数据与默认采集归属项目', 1, NOW(), NOW())"
+                ))
+        for name in ("crawled_data", "crawl_tasks", "agent_runs", "chat_history", "crawl_schedules", "data_versions"):
+            if name in existing_tables:
+                with self.engine.begin() as conn:
+                    conn.execute(text(f"UPDATE `{name}` SET project_id='default' WHERE project_id IS NULL OR project_id=''"))
+        # 旧数据索引状态回填：已有向量则标记 indexed，否则 pending
+        if "crawled_data" in existing_tables:
+            with self.engine.begin() as conn:
+                conn.execute(text("UPDATE crawled_data SET index_status='pending' WHERE index_status IS NULL OR index_status=''"))
+
     def init_db(self) -> None:
-        """Create application tables and indexes; safe to run on each startup."""
+        """Create application tables, indexes and lightweight column migrations."""
         for table in _TABLES.values():
             table.create(self.engine, checkfirst=True)
+        self._migrate_columns()
         logger.info("MySQL tables ensured (%s)", ", ".join(_TABLES))
 
     def _prepare(self, table_name: str, document: dict) -> dict:

@@ -15,6 +15,7 @@ const MonitorPage = lazy(() => import("./pages/MonitorPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 const TasksPage = lazy(() => import("./pages/TasksPage"));
 const TaskDetailPage = lazy(() => import("./pages/TaskDetailPage"));
+const TopicsPage = lazy(() => import("./pages/TopicsPage"));
 const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
 
 function PageFallback() {
@@ -97,6 +98,14 @@ export default function App() {
             element={
               <Suspense fallback={<PageFallback />}>
                 <DataPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/topics"
+            element={
+              <Suspense fallback={<PageFallback />}>
+                <TopicsPage />
               </Suspense>
             }
           />

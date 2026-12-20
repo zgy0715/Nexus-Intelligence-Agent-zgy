@@ -39,6 +39,8 @@ class AgentState:
     usage: dict = field(default_factory=lambda: {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
     # 任务创建参数快照（落库 extra 列；任务中心详情展示与重试使用）
     task_config: dict = field(default_factory=dict)
+    # 所属项目/知识库（个人版多主题隔离）
+    project_id: str = "default"
 
     cancel_flag: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -110,5 +112,6 @@ class AgentState:
             "error": self.error,
             "usage": self.usage,
             "task_config": self.task_config,
+            "project_id": self.project_id or "default",
             "created_at": self.created_at,
         }

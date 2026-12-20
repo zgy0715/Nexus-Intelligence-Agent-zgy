@@ -36,6 +36,7 @@ def _tokenize(text: str) -> list[str]:
 class BM25Doc:
     doc_id: str
     text: str
+    project_id: str = "default"
 
 
 @dataclass
@@ -54,6 +55,10 @@ class BM25Index:
     _id_set: set[str] = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _dirty: bool = False
+    _project_of: dict[str, str] = field(default_factory=dict)
+
+    def project_of(self, doc_id: str) -> str:
+        return self._project_of.get(doc_id, "default")
 
     def __post_init__(self) -> None:
         pass
@@ -65,13 +70,14 @@ class BM25Index:
     def build(self, docs: list[BM25Doc]) -> None:
         """全量构建（重复 doc_id 以新文档为准）。"""
         with self._lock:
-            merged: dict[str, str] = {}
+            merged: dict[str, BM25Doc] = {}
             for d in docs:
-                merged[d.doc_id] = d.text
-            self.corpus = [BM25Doc(k, v) for k, v in merged.items()]
+                merged[d.doc_id] = d
+            self.corpus = list(merged.values())
+            self._project_of = {d.doc_id: d.project_id for d in self.corpus}
             self._rebuild()
 
-    def add(self, doc_id: str, text: str) -> None:
+    def add(self, doc_id: str, text: str, project_id: str = "default") -> None:
         """增量插入/更新单文档（只标记脏位，重建推迟到下一次 search 前）。
 
         `_id_set` 必须同步维护：懒重建期间它仍承担重复 doc_id 的判重职责。
@@ -83,7 +89,8 @@ class BM25Index:
                 self.corpus = [d for d in self.corpus if d.doc_id != doc_id]
             else:
                 self._id_set.add(doc_id)
-            self.corpus.append(BM25Doc(doc_id, text))
+            self.corpus.append(BM25Doc(doc_id, text, project_id or "default"))
+            self._project_of[doc_id] = project_id or "default"
             self._dirty = True
 
     def remove(self, doc_id: str) -> None:
@@ -91,9 +98,10 @@ class BM25Index:
             if doc_id in self._id_set:
                 self.corpus = [d for d in self.corpus if d.doc_id != doc_id]
                 self._id_set.discard(doc_id)
+                self._project_of.pop(doc_id, None)
                 self._dirty = True
 
-    def search(self, query: str, top_k: int = 20) -> list[tuple[str, float]]:
+    def search(self, query: str, top_k: int = 20, project_id: str | None = None) -> list[tuple[str, float]]:
         """返回 [(doc_id, score)]，按分数降序。空索引/未构建返回 []。"""
         with self._lock:
             if self._dirty:
@@ -106,7 +114,16 @@ class BM25Index:
                 logger.debug(f"bm25 search failed: {e}")
                 return []
             pairs = sorted(zip(self._ids, scores), key=lambda x: x[1], reverse=True)
-            return [(doc_id, float(s)) for doc_id, s in pairs[:top_k] if s > 0]
+            out: list[tuple[str, float]] = []
+            for doc_id, s in pairs:
+                if s <= 0:
+                    break
+                if project_id and self._project_of.get(doc_id, "default") != project_id:
+                    continue
+                out.append((doc_id, float(s)))
+                if len(out) >= top_k:
+                    break
+            return out
 
     def _rebuild(self) -> None:
         try:
@@ -157,11 +174,15 @@ def ensure_bm25_loaded() -> int:
         rows = db.list(
             "crawled_data",
             order_by="created_at",
-            limit=2000,
-            columns=("id", "title", "content"),
+            limit=5000,
+            columns=("id", "title", "content", "project_id"),
         )
         docs = [
-            BM25Doc(doc_id=str(r.get("id")), text=f"{r.get('title') or ''}\n{(r.get('content') or '')[:3000]}")
+            BM25Doc(
+                doc_id=str(r.get("id")),
+                text=f"{r.get('title') or ''}\n{(r.get('content') or '')[:3000]}",
+                project_id=str(r.get("project_id") or "default"),
+            )
             for r in rows
             if r.get("content")
         ]

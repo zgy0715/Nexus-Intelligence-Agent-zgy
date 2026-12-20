@@ -4,6 +4,7 @@ export const TASK_KIND_LABEL: Record<UnifiedTaskKind, string> = {
   agent: "自主 Agent",
   batch: "批量爬取",
   single: "单页爬取",
+  schedule: "定时/主题采集",
 };
 
 export const TASK_STATUS_META: Record<UnifiedTaskStatus, { label: string; className: string }> = {
@@ -49,7 +50,7 @@ export function taskSummaryLine(task: {
   if (task.kind === "agent") {
     return `${num("pages_used")} 页 · ${num("steps_used")} 步 · ${num("finding_count")} 条发现`;
   }
-  if (task.kind === "batch") {
+  if (task.kind === "batch" || task.kind === "schedule") {
     const parts = [`${num("pages_crawled")} 页`, `保存 ${num("pages_stored")}`, `索引 ${num("pages_indexed")}`];
     if (num("findings") > 0) parts.push(`${num("findings")} 条发现`);
     const errors = num("page_errors") + num("storage_errors") + num("index_errors") + num("extraction_errors");

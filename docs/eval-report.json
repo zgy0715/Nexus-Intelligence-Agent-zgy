@@ -1,0 +1,137 @@
+{
+  "summary": {
+    "qa_total": 5,
+    "answerable_total": 4,
+    "no_answer_total": 1,
+    "top_k": 5,
+    "recall@1": 1.0,
+    "recall@3": 1.0,
+    "recall@5": 1.0,
+    "mrr": 1.0,
+    "source_coverage": 1.0,
+    "with_answers": true,
+    "answer_ok_rate": 1.0,
+    "no_answer_ok_rate": 1.0,
+    "project": "da657ea416c24cc9",
+    "generated_at": "2026-12-20T07:15:32Z"
+  },
+  "cases": [
+    {
+      "id": "q1",
+      "question": "Example Domain 这个页面主要用来做什么？",
+      "answerable": true,
+      "retrieved_urls": [
+        "https://example.com/",
+        "https://www.iana.org/domains/reserved",
+        "https://www.rfc-editor.org/info/rfc2606/"
+      ],
+      "hit_ranks": [
+        1
+      ],
+      "recall@1": true,
+      "recall@3": true,
+      "recall@5": true,
+      "source_coverage": 1.0,
+      "mrr": 1.0,
+      "retrieval_ms": 3609.6,
+      "answer": "根据参考内容，Example Domain 页面主要用于文档示例用途，不需要事先获得许可即可使用。它不是一个实际服务，因此不建议依赖它进行测试和监控[来源1]。\n\n另外，example.com 等域名是依据 RFC 2606 和 RFC 6761 保留用于文档目的的，可以在文档中作为示例使用，无需事先协调，且不可注册或转让[来源2]。RFC 2606 的标题即为“保留的顶级 DNS 名称”（Reserved Top Level DNS Names）[来源3]。",
+      "mode": "rag",
+      "citation_annotated": true,
+      "keyword_grounding": true,
+      "answer_ok": true
+    },
+    {
+      "id": "q2",
+      "question": "Example Domain 页面说明可以在什么场景使用，并且不需要申请许可？",
+      "answerable": true,
+      "retrieved_urls": [
+        "https://example.com/",
+        "https://www.iana.org/domains/reserved",
+        "https://www.rfc-editor.org/info/rfc2606/"
+      ],
+      "hit_ranks": [
+        1
+      ],
+      "recall@1": true,
+      "recall@3": true,
+      "recall@5": true,
+      "source_coverage": 1.0,
+      "mrr": 1.0,
+      "retrieval_ms": 12.0,
+      "answer": "根据参考内容，Example Domain 页面说明该域名可用于**文档示例（documentation examples）**，且**无需申请许可**。原文表述为：\"This domain is for use in documentation examples without needing permission.\"[来源1]\n\n需要补充的是，该页面同时提示这**不是一个服务**，建议不要依赖它进行测试和监控（\"This is not a service; avoid relying on it for testing and monitoring purposes.\"）[来源1]。此外，RFC 2606 也讨论了在文档示例、测试等场景中使用保留域名的相关考虑[来源3]。",
+      "mode": "rag",
+      "citation_annotated": true,
+      "keyword_grounding": true,
+      "answer_ok": true
+    },
+    {
+      "id": "q3",
+      "question": "IANA 保留域名页面介绍了哪些保留域名？",
+      "answerable": true,
+      "retrieved_urls": [
+        "https://www.iana.org/domains/reserved",
+        "https://www.rfc-editor.org/info/rfc2606/",
+        "https://example.com/"
+      ],
+      "hit_ranks": [
+        1
+      ],
+      "recall@1": true,
+      "recall@3": true,
+      "recall@5": true,
+      "source_coverage": 1.0,
+      "mrr": 1.0,
+      "retrieval_ms": 39.7,
+      "answer": "根据参考内容，IANA 保留域名页面主要介绍了以下保留域名：\n\n1. **示例域名（Example domains）**：如 `example.com` 和 `example.org`，依据 RFC 2606 和 RFC 6761 维护，用于文档中的说明性示例，无需事先与 IANA 协调即可使用，但不可注册或转让[来源1]。\n\n2. **测试用 IDN 顶级域名（Test IDN top-level domains）**：页面中列出了这一类保留域名，但参考内容未提供具体名称[来源1]。\n\n此外，RFC 2606 提到保留顶级域名用于测试和文档示例，以便在不与当前或未来实际 TLD 冲突的情况下创建名称[来源2]。`example.com` 页面也说明该域名可用于文档示例而无需许可，但并非实际服务[来源3]。",
+      "mode": "rag",
+      "citation_annotated": true,
+      "keyword_grounding": true,
+      "answer_ok": true
+    },
+    {
+      "id": "q4",
+      "question": "哪些域名由 IANA 特别保留用于文档示例？",
+      "answerable": true,
+      "retrieved_urls": [
+        "https://www.iana.org/domains/reserved",
+        "https://www.rfc-editor.org/info/rfc2606/",
+        "https://example.com/"
+      ],
+      "hit_ranks": [
+        1,
+        3
+      ],
+      "recall@1": true,
+      "recall@3": true,
+      "recall@5": true,
+      "source_coverage": 1.0,
+      "mrr": 1.0,
+      "retrieval_ms": 12.3,
+      "answer": "根据参考内容，IANA 特别保留用于文档示例的域名包括：\n\n- **example.com**：该域名用于文档示例，无需许可，且明确说明这不是一项服务，应避免将其用于测试和监控目的[来源3]。\n- RFC 2606 定义了保留的顶级 DNS 名称，用于测试和文档示例，以避免与当前或未来的实际 TLD 名称冲突[来源2]。\n\n此外，IANA 管理的保留域名中还包括基于政策原因注册给 IANA 或 ICANN 的域名，这些域名不可用于注册或转移（国家名称 .info 域名除外）[来源1]。但参考内容中未明确列出所有由 IANA 特别保留用于文档示例的具体域名清单。",
+      "mode": "rag",
+      "citation_annotated": true,
+      "keyword_grounding": true,
+      "answer_ok": true
+    },
+    {
+      "id": "q5",
+      "question": "量子纠缠在 2026 年的最新实验进展是什么？",
+      "answerable": false,
+      "retrieved_urls": [
+        "https://www.rfc-editor.org/info/rfc2606/",
+        "https://www.iana.org/domains/reserved"
+      ],
+      "hit_ranks": [],
+      "recall@1": false,
+      "recall@3": false,
+      "recall@5": false,
+      "source_coverage": null,
+      "mrr": null,
+      "retrieval_ms": 13.0,
+      "answer": "当前知识库中没有找到与该问题足够相关的证据（未命中任何文档）。建议：1）先在当前项目中采集相关来源；2）换用更具体的站点/主题关键词；3）关闭“仅基于知识库”让模型直接回答。",
+      "mode": "insufficient",
+      "no_answer_handled": true,
+      "answer_ok": true
+    }
+  ]
+}

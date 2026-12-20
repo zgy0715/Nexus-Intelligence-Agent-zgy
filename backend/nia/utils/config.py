@@ -92,6 +92,14 @@ class Config:
     else:
         EMBED_DIM = int(_EMBED_DIM_ENV)
 
+    # ── 网络 / 代理 ────────────────────────────────────────────────
+    # 可选 HTTP(S) 代理，如 http://127.0.0.1:7890；留空 = 直连
+    CRAWL_PROXY_URL = os.getenv("CRAWL_PROXY_URL", "")
+    # 异步索引开关：true = 采集落库后后台建索引（默认），false = 同步（旧行为）
+    INDEX_ASYNC = os.getenv("INDEX_ASYNC", "true").lower() in ("1", "true", "yes", "on")
+    # 统一任务队列调度开关（持久化队列 + 重试恢复）
+    TASK_QUEUE_ENABLED = os.getenv("TASK_QUEUE_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+
     # ── 基础设施 ──────────────────────────────────────────────────
     REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
     MYSQL_URL = os.getenv(
@@ -138,6 +146,10 @@ class Config:
     RAG_RRF_K = int(os.getenv("RAG_RRF_K", "60"))
     # 每路召回候选数（融合前；最终仍取 RAG_TOP_K）
     RAG_CANDIDATE_K = int(os.getenv("RAG_CANDIDATE_K", "20"))
+    # 同一来源最多占用的检索结果条数（避免单一站点刷屏）
+    RAG_MAX_PER_SOURCE = int(os.getenv("RAG_MAX_PER_SOURCE", "2"))
+    # 「仅基于知识库」严格证据阈值（高于普通检索，避免低相关度向量分数也进入回答）
+    RAG_STRICT_THRESHOLD = float(os.getenv("RAG_STRICT_THRESHOLD", "0.42"))
     # 交叉编码重排模型（fastembed）；留空 = 禁用。可选 "BAAI/bge-reranker-base"（约 1GB，HF 镜像下载）
     RERANK_MODEL = os.getenv("RERANK_MODEL", "")
     # 查询改写（辅助模型生成多个检索变体）

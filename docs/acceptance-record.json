@@ -1,0 +1,243 @@
+{
+  "started_at": "2026-12-20T07:14:26.788700+00:00",
+  "finished_at": "2026-12-20T07:14:50.825001+00:00",
+  "base_url": "http://127.0.0.1:8010",
+  "project_id": "da657ea416c24cc9",
+  "duration_s": 24.0,
+  "passed": 16,
+  "total": 16,
+  "results": [
+    {
+      "name": "health_ready",
+      "ok": true,
+      "elapsed_s": 0.4,
+      "detail": {
+        "health": {
+          "status": "ok",
+          "version": "2.2.0"
+        },
+        "ready": {
+          "status": "ok",
+          "mysql": true,
+          "redis": true
+        }
+      }
+    },
+    {
+      "name": "create_project",
+      "ok": true,
+      "elapsed_s": 0.01,
+      "detail": {
+        "project_id": "da657ea416c24cc9",
+        "name": "验收项目-1797750867"
+      }
+    },
+    {
+      "name": "idempotent_submit",
+      "ok": true,
+      "elapsed_s": 0.57,
+      "detail": {
+        "first": 200,
+        "second": {
+          "seeds": [
+            "https://example.com"
+          ],
+          "status": "running",
+          "task_id": "60cd18f0-51e1-4985-853e-e0012c1f00ff",
+          "project_id": "da657ea416c24cc9",
+          "deduplicated": true
+        }
+      }
+    },
+    {
+      "name": "idem_task_completed",
+      "ok": true,
+      "elapsed_s": null,
+      "detail": {
+        "status": "completed",
+        "summary": {
+          "pages_crawled": 1,
+          "findings": 0,
+          "pages_stored": 1,
+          "pages_indexed": 0,
+          "storage_errors": 0,
+          "index_errors": 0,
+          "extraction_errors": 0,
+          "page_errors": 0,
+          "duplicates": 0,
+          "elapsed": 0.54
+        }
+      }
+    },
+    {
+      "name": "batch_crawl_with_schema",
+      "ok": true,
+      "elapsed_s": 1.44,
+      "detail": {
+        "status": "completed",
+        "summary": {
+          "pages_crawled": 2,
+          "findings": 2,
+          "pages_stored": 2,
+          "pages_indexed": 0,
+          "storage_errors": 0,
+          "index_errors": 0,
+          "extraction_errors": 0,
+          "page_errors": 0,
+          "duplicates": 0,
+          "elapsed": 0.09
+        },
+        "error": ""
+      }
+    },
+    {
+      "name": "async_indexing",
+      "ok": true,
+      "elapsed_s": 1.03,
+      "detail": {
+        "docs": 3,
+        "indexed": 3,
+        "states": [
+          {
+            "id": "2c2d5b47",
+            "index_status": "indexed",
+            "index_error": null
+          },
+          {
+            "id": "44885de5",
+            "index_status": "indexed",
+            "index_error": null
+          },
+          {
+            "id": "e7a6f42d",
+            "index_status": "indexed",
+            "index_error": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "structured_schema_evidence",
+      "ok": true,
+      "elapsed_s": null,
+      "detail": {
+        "extracted": {
+          "title": "Example Domain",
+          "summary": "该域名用于文档示例，无需许可，但并非服务，应避免依赖其进行测试和监控。"
+        },
+        "evidence_keys": [
+          "title",
+          "summary"
+        ],
+        "validation_errors": null
+      }
+    },
+    {
+      "name": "agent_run_report",
+      "ok": true,
+      "elapsed_s": 12.06,
+      "detail": {
+        "status": "partial",
+        "pages": 3,
+        "findings": 2,
+        "report_chars": 990,
+        "error": ""
+      }
+    },
+    {
+      "name": "agent_events_replay",
+      "ok": true,
+      "elapsed_s": null,
+      "detail": {
+        "events": 21,
+        "expired": false,
+        "finished": true
+      }
+    },
+    {
+      "name": "rag_stream_answer_with_sources",
+      "ok": true,
+      "elapsed_s": 3.79,
+      "detail": {
+        "mode": "rag",
+        "sources": 3,
+        "answer_chars": 81,
+        "first_source": {
+          "url": "https://example.com/",
+          "title": "Example Domain",
+          "content_snippet": "This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.",
+          "snippet": "This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.",
+          "crawled_data_id": "69ec736d-c751-4825-8527-21c9f40de631",
+          "chunk_index": 0,
+          "score": 0.5089
+        },
+        "error": ""
+      }
+    },
+    {
+      "name": "knowledge_only_no_evidence",
+      "ok": true,
+      "elapsed_s": 0.07,
+      "detail": {
+        "mode": "insufficient",
+        "answer": "当前知识库中没有找到与该问题足够相关的证据（未命中任何文档）。建议：1）先在当前项目中采集相关来源；2）换用更具体的站点/主题关键词；3）关闭“仅基于知识库”让模型直接回答。",
+        "error": ""
+      }
+    },
+    {
+      "name": "chat_session_history",
+      "ok": true,
+      "elapsed_s": null,
+      "detail": {
+        "count": 4
+      }
+    },
+    {
+      "name": "export_counts_match",
+      "ok": true,
+      "elapsed_s": 0.02,
+      "detail": {
+        "preview_total": 6,
+        "exported": 6,
+        "header_rows": "6",
+        "csv_status": 200
+      }
+    },
+    {
+      "name": "manual_field_correction_versioned",
+      "ok": true,
+      "elapsed_s": 0.02,
+      "detail": {
+        "patch_status": 200,
+        "versions": 1
+      }
+    },
+    {
+      "name": "topic_subscription_closed_loop",
+      "ok": true,
+      "elapsed_s": 4.57,
+      "detail": {
+        "topic_id": "0c381ef624d04e50bc235d428fa85d2d",
+        "task_status": "completed",
+        "reports": 1,
+        "report_chars": 900,
+        "report_stats": {
+          "changes": 0,
+          "documents": 2,
+          "llm_summary": true
+        },
+        "export_status": 200
+      }
+    },
+    {
+      "name": "project_isolation",
+      "ok": true,
+      "elapsed_s": 0.02,
+      "detail": {
+        "other_data_total": 0,
+        "other_history": 0,
+        "other_topics": 0
+      }
+    }
+  ]
+}

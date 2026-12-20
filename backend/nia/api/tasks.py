@@ -18,7 +18,9 @@ import logging
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+
+from nia.api.projects import resolve_project_id
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +69,7 @@ def _get_db():
 def _crawl_kind(doc: dict) -> str:
     """批量 / 单页任务共用 crawl_tasks；旧数据没有 kind 字段时按历史特征推断。"""
     kind = doc.get("kind")
-    if kind in ("batch", "single"):
+    if kind in ("batch", "single", "schedule"):
         return kind
     if "stats" in doc or "max_pages" in doc or "seeds" in doc or str(doc.get("message") or "").startswith("批量爬取"):
         return "batch"
@@ -143,7 +145,7 @@ def _live_doc(kind: str, live: Any, task_id: str) -> dict:
         cfg = live.get("config") or {}
         return {
             "task_id": task_id,
-            "kind": "batch",
+            "kind": live.get("kind") or "batch",
             "status": live.get("status") or "running",
             "created_at": live.get("created_at"),
             "seeds": cfg.get("seeds") or live.get("seeds") or [],
@@ -204,12 +206,13 @@ def _agent_config(doc: dict) -> dict:
         "max_depth": cfg.get("max_depth"),
         "use_js": bool(cfg.get("use_js", False)),
         "retry_of": cfg.get("retry_of") or doc.get("retry_of"),
+        "project_id": cfg.get("project_id") or doc.get("project_id") or "default",
     }
 
 
 def _batch_config(doc: dict) -> dict:
     cfg = doc.get("config") if isinstance(doc.get("config"), dict) else {}
-    merged = {**cfg, **{k: doc.get(k) for k in ("seeds", "instruction", "use_js", "max_depth", "max_pages", "same_domain_only", "retry_of") if doc.get(k) is not None}}
+    merged = {**cfg, **{k: doc.get(k) for k in ("seeds", "instruction", "use_js", "max_depth", "max_pages", "same_domain_only", "retry_of", "project_id", "schema") if doc.get(k) is not None}}
     seeds = merged.get("seeds")
     if not seeds and doc.get("url"):
         seeds = [doc["url"]]
@@ -221,6 +224,8 @@ def _batch_config(doc: dict) -> dict:
         "max_pages": int(merged.get("max_pages") or 20),
         "same_domain_only": bool(merged.get("same_domain_only", True)),
         "retry_of": merged.get("retry_of"),
+        "project_id": merged.get("project_id") or "default",
+        "schema": list(merged.get("schema") or []),
     }
 
 
@@ -230,13 +235,14 @@ def _single_config(doc: dict) -> dict:
         "instruction": doc.get("instruction") or "",
         "use_js": bool(doc.get("use_js", False)),
         "retry_of": doc.get("retry_of"),
+        "project_id": doc.get("project_id") or "default",
     }
 
 
 def _config_of(kind: str, doc: dict) -> dict:
     if kind == "agent":
         return _agent_config(doc)
-    if kind == "batch":
+    if kind in ("batch", "schedule"):
         return _batch_config(doc)
     return _single_config(doc)
 
@@ -270,6 +276,7 @@ def _detail(kind: str, doc: dict, live: Any) -> dict:
         return {
             "id": task_id,
             "kind": "agent",
+            "project_id": config.get("project_id") or doc.get("project_id") or "default",
             "status": status,
             "raw_status": raw,
             "title": doc.get("goal") or config.get("goal") or "",
@@ -294,7 +301,7 @@ def _detail(kind: str, doc: dict, live: Any) -> dict:
             "retry_of": config.get("retry_of"),
         }
 
-    if kind == "batch":
+    if kind in ("batch", "schedule"):
         raw = (live.get("status") if live is not None else None) or doc.get("status") or "running"
         status = _effective_status("batch", raw, live)
         config = _batch_config(doc)
@@ -302,7 +309,8 @@ def _detail(kind: str, doc: dict, live: Any) -> dict:
         title = config.get("instruction") or (config["seeds"][0] if config.get("seeds") else "批量爬取")
         return {
             "id": task_id,
-            "kind": "batch",
+            "kind": kind,
+            "project_id": config.get("project_id") or doc.get("project_id") or "default",
             "status": status,
             "raw_status": raw,
             "title": title,
@@ -327,6 +335,7 @@ def _detail(kind: str, doc: dict, live: Any) -> dict:
     return {
         "id": task_id,
         "kind": "single",
+        "project_id": config.get("project_id") or doc.get("project_id") or "default",
         "status": status,
         "raw_status": raw,
         "title": doc.get("title") or config.get("url") or "",
@@ -344,7 +353,7 @@ def _detail(kind: str, doc: dict, live: Any) -> dict:
         "message": doc.get("message") or "",
         "error": doc.get("error") or "",
         "events": {"streaming": streaming, "retention_hours": _EVENT_RETENTION_HOURS},
-        "can_cancel": False,
+        "can_cancel": streaming,
         "can_retry": status in _TERMINAL,
         "retry_of": config.get("retry_of"),
         "_extracted_data": doc.get("extracted_data") or {},
@@ -356,22 +365,31 @@ def _detail(kind: str, doc: dict, live: Any) -> dict:
 
 @router.get("")
 async def list_tasks(
+    request: Request,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
-    kind: str | None = Query(None, pattern="^(agent|batch|single)$"),
+    kind: str | None = Query(None, pattern="^(agent|batch|single|schedule)$"),
     status: str | None = Query(None, pattern="^(running|queued|completed|partial|failed|cancelled|interrupted)$"),
+    project_id: str | None = Query(None),
 ):
-    """统一任务列表（Agent / 批量 / 单页），按创建时间倒序。"""
+    """统一任务列表（Agent / 批量 / 单页），按创建时间倒序，按项目隔离。"""
     fetch_n = offset + limit + 1
+    pid = resolve_project_id(request, project_id)
 
     def _load() -> tuple[list[dict], list[dict]]:
         db = _get_db()
         agents: list[dict] = []
         crawls: list[dict] = []
         if kind in (None, "agent"):
-            agents = db.list("agent_runs", order_by="created_at", limit=fetch_n, exclude=("report", "findings"))
+            agents = db.list(
+                "agent_runs", filters={"project_id": pid}, order_by="created_at",
+                limit=fetch_n, exclude=("report", "findings"),
+            )
         if kind in (None, "batch", "single"):
-            crawls = db.list("crawl_tasks", order_by="created_at", limit=fetch_n, exclude=("history", "events"))
+            crawls = db.list(
+                "crawl_tasks", filters={"project_id": pid}, order_by="created_at",
+                limit=fetch_n, exclude=("history", "events"),
+            )
         return agents, crawls
 
     try:
@@ -463,7 +481,7 @@ async def get_task_events(
             payload["events_expired"] = not payload.get("events_available")
         return payload
 
-    if kind == "batch":
+    if kind in ("batch", "schedule"):
         if live is not None:
             raw_events = [e for e in (live.get("events") or []) if int(e.get("seq", 0)) > after and e.get("event") != "_eof"]
             page = raw_events[:limit]
@@ -486,7 +504,7 @@ async def get_task_events(
             }
         return {
             "task_id": task_id,
-            "kind": "batch",
+            "kind": kind,
             "status": status,
             "finished": finished,
             "events": [],
@@ -495,7 +513,7 @@ async def get_task_events(
             "events_available": False,
             "events_expired": True,
             "incomplete": True,
-            "message": "批量任务的实时事件仅在进程内存保留，重启或清理后不可回放；已恢复任务状态与统计快照。",
+            "message": "实时任务事件仅在进程内存保留，重启或清理后不可回放；已恢复任务状态与统计快照。",
             "snapshot": {
                 "status": doc.get("status") or "",
                 "message": doc.get("message") or "",
@@ -548,6 +566,35 @@ async def get_task_events(
     }
 
 
+@router.post("/{task_id}/cancel")
+async def cancel_task(task_id: str):
+    """统一取消入口：Agent 协作式取消、批量任务下一检查点取消、单页步骤间取消。"""
+    kind, live, doc = await _resolve_task(task_id)
+    if kind is None or doc is None:
+        raise HTTPException(404, "任务不存在")
+    status = _effective_status(kind, doc.get("status"), live)
+    if status not in _ACTIVE:
+        return {"message": f"任务已结束（{status}），无需取消", "status": status}
+    if kind == "agent":
+        if live is None:
+            raise HTTPException(409, "任务运行实例不在当前进程，无法取消")
+        live.state.cancel()
+        return {"message": "已请求取消，Agent 将尽快收尾汇总", "status": "cancelling"}
+    if kind == "batch":
+        if live is None:
+            raise HTTPException(409, "任务运行实例不在当前进程，无法取消")
+        live["cancel_requested"] = True
+        return {"message": "已请求取消，批量任务将在当前批次结束后停止", "status": "cancelling"}
+    # single
+    from nia.api import crawl as crawl_api
+
+    t = crawl_api._tasks.get(task_id)
+    if t is None:
+        raise HTTPException(409, "任务运行实例不在当前进程，无法取消")
+    t["cancel_requested"] = True
+    return {"message": "已请求取消，将在当前步骤结束后停止", "status": "cancelling"}
+
+
 @router.post("/{task_id}/retry")
 async def retry_task(task_id: str):
     """按原任务保存的配置创建一个新任务（不覆盖原记录，新任务记录 retry_of）。"""
@@ -571,6 +618,7 @@ async def retry_task(task_id: str):
             max_depth=cfg.get("max_depth") if cfg.get("max_depth") is not None else None,
             use_js=bool(cfg.get("use_js")),
             retry_of=task_id,
+            project_id=cfg.get("project_id") or "default",
         )
         res = await agent_api.start_agent(req)
         return {"task_id": res["run_id"], "kind": "agent", "status": "running", "retry_of": task_id}
@@ -588,6 +636,8 @@ async def retry_task(task_id: str):
             max_pages=int(cfg.get("max_pages") or 20),
             same_domain_only=bool(cfg.get("same_domain_only", True)),
             retry_of=task_id,
+            project_id=cfg.get("project_id") or "default",
+            schema=list(cfg.get("schema") or []),
         )
         res = await crawl_api.create_batch_crawl(req)
         return {"task_id": res["task_id"], "kind": "batch", "status": res.get("status", "running"), "retry_of": task_id}
@@ -601,6 +651,7 @@ async def retry_task(task_id: str):
         instruction=cfg["instruction"],
         use_js=bool(cfg.get("use_js")),
         retry_of=task_id,
+        project_id=cfg.get("project_id") or "default",
     )
     res = await crawl_api.create_crawl_task(req)
     return {"task_id": res["task_id"], "kind": "single", "status": res.get("status", "queued"), "retry_of": task_id}

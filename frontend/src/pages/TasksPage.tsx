@@ -10,6 +10,7 @@ import { Link, useNavigate } from "react-router-dom";
 import {
   AlertCircle,
   Bot,
+  CalendarClock,
   Copy,
   FileText,
   Globe,
@@ -39,6 +40,7 @@ const KIND_ICON: Record<UnifiedTaskKind, typeof Bot> = {
   agent: Bot,
   batch: Globe,
   single: FileText,
+  schedule: CalendarClock,
 };
 
 const KIND_FILTERS: { key: "" | UnifiedTaskKind; label: string }[] = [
@@ -46,6 +48,7 @@ const KIND_FILTERS: { key: "" | UnifiedTaskKind; label: string }[] = [
   { key: "agent", label: "自主 Agent" },
   { key: "batch", label: "批量爬取" },
   { key: "single", label: "单页爬取" },
+  { key: "schedule", label: "定时/主题" },
 ];
 
 export default function TasksPage() {

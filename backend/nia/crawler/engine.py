@@ -62,6 +62,7 @@ class CrawlEngine:
         pages_indexed = 0
         storage_errors = 0
         index_errors = 0
+        index_pending = 0
         extraction_errors = 0
         extraction_tasks: list[asyncio.Task] = []
 
@@ -91,7 +92,11 @@ class CrawlEngine:
                         logger.exception("finding persistence failed for %s", f.url)
                         storage_errors += 1
                         await emit("storage_error", url=f.url, error="结构化结果保存失败，请保留本次结果并检查数据库")
-                await emit("finding", url=f.url, title=f.title, fields=len(f.data), data=f.data)
+                await emit(
+                    "finding", url=f.url, title=f.title, fields=len(f.data), data=f.data,
+                    evidence=getattr(f, "evidence", {}) or {},
+                    validation_errors=getattr(f, "validation_errors", []) or [],
+                )
 
         await emit("start", seeds=seeds, max_pages=cfg.max_pages, max_depth=cfg.max_depth)
 
@@ -183,6 +188,8 @@ class CrawlEngine:
                                     pages_stored += 1
                                     if persistence.indexed:
                                         pages_indexed += 1
+                                    elif persistence.index_pending:
+                                        index_pending += 1
                                     else:
                                         index_errors += 1
                                         await emit("index_error", url=page.url, error=persistence.error)
@@ -192,6 +199,7 @@ class CrawlEngine:
                         pages[-1].update(
                             stored=persistence.stored if persistence else None,
                             indexed=persistence.indexed if persistence else None,
+                            index_pending=persistence.index_pending if persistence else None,
                         )
 
                         if depth < cfg.max_depth:
@@ -213,6 +221,7 @@ class CrawlEngine:
                             queued=frontier.queued_count,
                             stored=persistence.stored if persistence else None,
                             indexed=persistence.indexed if persistence else None,
+                            index_pending=persistence.index_pending if persistence else None,
                         )
 
                         if len(pages) >= cfg.max_pages:
@@ -244,6 +253,7 @@ class CrawlEngine:
             "pages_indexed": pages_indexed,
             "storage_errors": storage_errors,
             "index_errors": index_errors,
+            "pages_index_pending": index_pending,
             "extraction_errors": extraction_errors,
         }
         status = crawl_status(stats)

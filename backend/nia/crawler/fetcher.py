@@ -21,7 +21,24 @@ import httpx
 
 from nia.crawler.models import CrawlConfig, FetchResult
 from nia.crawler.robots import RobotsCache, origin_of
+from nia.utils.config import Config
 from nia.utils.url_safety import resolve_and_check
+
+
+def classify_error(exc: BaseException) -> str:
+    """把异常归类为可操作的错误类型（DNS / 代理 / TLS / 超时 / 网络）。"""
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.ProxyError):
+        return "proxy"
+    text = f"{type(exc).__name__} {exc}".lower()
+    if "proxy" in text or "tunnel" in text or "socks" in text:
+        return "proxy"
+    if any(tok in text for tok in ("getaddrinfo", "name or service", "nodename", "gaierror", "dns")):
+        return "dns"
+    if any(tok in text for tok in ("ssl", "certificate", "tls", "handshake")):
+        return "tls"
+    return "network"
 
 logger = logging.getLogger(__name__)
 
@@ -108,20 +125,23 @@ class AsyncFetcher:
         self._client: httpx.AsyncClient | None = None
 
     async def __aenter__(self) -> "AsyncFetcher":
-        self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(self._config.request_timeout, connect=10.0),
-            limits=httpx.Limits(
+        client_kwargs: dict = {
+            "timeout": httpx.Timeout(self._config.request_timeout, connect=10.0),
+            "limits": httpx.Limits(
                 max_connections=max(self._config.concurrency * 2, 8),
                 max_keepalive_connections=max(self._config.concurrency, 4),
             ),
-            follow_redirects=False,  # 手动跟随，逐跳校验
-            trust_env=False,  # 系统代理环境变量可能含 httpx 无法解析的条目
-            headers={
+            "follow_redirects": False,  # 手动跟随，逐跳校验
+            "trust_env": False,  # 系统代理环境变量可能含 httpx 无法解析的条目
+            "headers": {
                 "User-Agent": _UA,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             },
-        )
+        }
+        if Config.CRAWL_PROXY_URL:
+            client_kwargs["proxy"] = Config.CRAWL_PROXY_URL
+        self._client = httpx.AsyncClient(**client_kwargs)
         return self
 
     async def __aexit__(self, *exc) -> None:
@@ -186,7 +206,7 @@ class AsyncFetcher:
         # 这里挡下 httpx 路径、JS 渲染路径与 JS 回退路径的所有入口（各路径内部仍有逐跳复检）。
         ok, reason = resolve_and_check(url)
         if not ok:
-            return FetchResult(url=url, success=False, error=f"URL 被安全策略拦截: {reason}")
+            return FetchResult(url=url, success=False, error=f"URL 被安全策略拦截: {reason}", error_type="security")
 
         try:
             allowed, delay = await self._check_robots(url)
@@ -204,6 +224,7 @@ class AsyncFetcher:
                 success=False,
                 blocked_by_robots=True,
                 error="robots.txt 禁止抓取该路径",
+                error_type="robots",
             )
 
         if self._config.use_js:
@@ -232,7 +253,7 @@ class AsyncFetcher:
         for url, item in zip(urls, raw):
             if isinstance(item, BaseException):
                 logger.warning("fetch %s raised %s: %s", url, type(item).__name__, item)
-                results.append(FetchResult(url=url, success=False, error=f"{type(item).__name__}: {item}"[:300]))
+                results.append(FetchResult(url=url, success=False, error=f"{type(item).__name__}: {item}"[:300], error_type=classify_error(item)))
             else:
                 results.append(item)
         return results
@@ -243,12 +264,14 @@ class AsyncFetcher:
         async with sem:
             async with self._sem:
                 last_err = ""
+                last_type = "network"
                 for attempt in range(self._config.max_retries + 1):
                     try:
                         await self._wait_domain_delay(url)
                         return await self._request_once(url)
                     except _RetryableStatus as e:
                         last_err = f"HTTP {e.status}"
+                        last_type = "http"
                         if attempt < self._config.max_retries:
                             backoff = 0.5 * (2**attempt)
                             if e.retry_after:
@@ -256,9 +279,10 @@ class AsyncFetcher:
                             await asyncio.sleep(backoff + random.uniform(0, 0.3))
                     except (httpx.TimeoutException, httpx.TransportError) as e:
                         last_err = f"{type(e).__name__}: {e}"
+                        last_type = classify_error(e)
                         if attempt < self._config.max_retries:
                             await asyncio.sleep(0.5 * (2**attempt) + random.uniform(0, 0.3))
-                return FetchResult(url=url, success=False, error=last_err or "fetch failed")
+                return FetchResult(url=url, success=False, error=last_err or "fetch failed", error_type=locals().get("last_type", "network"))
 
     async def _request_once(self, url: str) -> FetchResult:
         """单次请求，手动跟随重定向并逐跳校验。"""
@@ -269,7 +293,7 @@ class AsyncFetcher:
         for _hop in range(_MAX_REDIRECTS + 1):
             ok, reason = resolve_and_check(current)
             if not ok:
-                return FetchResult(url=url, final_url=current, success=False, error=f"URL 被安全策略拦截: {reason}")
+                return FetchResult(url=url, final_url=current, success=False, error=f"URL 被安全策略拦截: {reason}", error_type="security")
 
             async with self._client.stream("GET", current) as resp:
                 if resp.status_code in _REDIRECT_STATUS:
@@ -281,10 +305,11 @@ class AsyncFetcher:
                             status_code=resp.status_code,
                             success=False,
                             error=f"重定向缺少 Location (HTTP {resp.status_code})",
+                            error_type="redirect",
                         )
                     nxt = urljoin(str(resp.url), location)
                     if nxt == current:
-                        return FetchResult(url=url, final_url=current, success=False, error="重定向死循环")
+                        return FetchResult(url=url, final_url=current, success=False, error="重定向死循环", error_type="redirect")
                     current = nxt
                     continue
 
@@ -300,6 +325,7 @@ class AsyncFetcher:
                         success=False,
                         content_type=content_type,
                         error=f"不支持的内容类型: {content_type}",
+                        error_type="unsupported_type",
                     )
 
                 declared = resp.headers.get("content-length")
@@ -311,6 +337,7 @@ class AsyncFetcher:
                         success=False,
                         content_type=content_type,
                         error=f"响应体过大: {declared} 字节（上限 {max_bytes}）",
+                        error_type="too_large",
                     )
 
                 body, truncated = await _read_capped(resp, max_bytes)
@@ -324,11 +351,12 @@ class AsyncFetcher:
                     status_code=resp.status_code,
                     success=resp.status_code < 400 and bool(html),
                     error="" if resp.status_code < 400 else f"HTTP {resp.status_code}",
+                    error_type="" if resp.status_code < 400 else "http",
                     content_type=content_type,
                     truncated=truncated,
                 )
 
-        return FetchResult(url=url, final_url=current, success=False, error=f"重定向次数超过 {_MAX_REDIRECTS}")
+        return FetchResult(url=url, final_url=current, success=False, error=f"重定向次数超过 {_MAX_REDIRECTS}", error_type="redirect")
 
     async def _fetch_js(self, url: str) -> FetchResult:
         from nia.crawler.browser_pool import AsyncBrowserPool

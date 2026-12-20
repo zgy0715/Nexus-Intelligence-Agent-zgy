@@ -50,6 +50,10 @@ const OUTCOME_LABEL: Record<Outcome, string> = {
   completed: "爬取完成", partial: "部分完成，请检查提示", failed: "爬取未成功", cancelled: "已取消",
 };
 
+function newIdemKey(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 const rowVariants: Variants = {
   hidden: { opacity: 0, y: 14 },
   show: (i: number) => ({ opacity: 1, y: 0, transition: { delay: Math.min(i, 8) * 0.05, duration: 0.28, ease: "easeOut" } }),
@@ -62,6 +66,9 @@ export default function CrawlPage() {
   const [maxPages, setMaxPages] = useState(20);
   const [sameDomain, setSameDomain] = useState(true);
   const [useJs, setUseJs] = useState(false);
+  const [schemaText, setSchemaText] = useState("");
+  const [schemaOpen, setSchemaOpen] = useState(false);
+  const idemKeyRef = useRef<string | null>(null);
 
   const [running, setRunning] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -156,6 +163,18 @@ export default function CrawlPage() {
     if (seedList.length === 0) return toast.error("请至少填写一个 URL");
     if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 500) return toast.error("最大页数需要是 1–500 的整数");
     if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > 5) return toast.error("跟随深度需要是 0–5 的整数");
+    let schema: { name: string; type?: string; required?: boolean; description?: string; example?: string }[] = [];
+    if (schemaText.trim()) {
+      try {
+        const parsed = JSON.parse(schemaText);
+        if (!Array.isArray(parsed) || parsed.some((f) => !f || typeof f !== "object" || !String((f as { name?: unknown }).name || "").trim())) {
+          throw new Error("Schema 必须是字段数组，每项包含 name");
+        }
+        schema = parsed;
+      } catch (e) {
+        return toast.error("字段 Schema 无效", { description: e instanceof Error ? e.message : String(e) });
+      }
+    }
 
     cleanupRef.current?.();
     setPages([]);
@@ -169,6 +188,7 @@ export default function CrawlPage() {
     setStarting(true);
 
     try {
+      if (!idemKeyRef.current) idemKeyRef.current = newIdemKey();
       const { task_id } = await api.batchCrawl({
         seeds: seedList,
         instruction: instruction.trim(),
@@ -176,7 +196,9 @@ export default function CrawlPage() {
         max_depth: maxDepth,
         max_pages: maxPages,
         same_domain_only: sameDomain,
-      });
+        schema,
+      }, idemKeyRef.current);
+      idemKeyRef.current = null;
       setTaskId(task_id);
       setRunning(true);
       cleanupRef.current = api.subscribeBatch(
@@ -288,7 +310,25 @@ export default function CrawlPage() {
                     <button type="button" role="switch" aria-checked={useJs} disabled={busy} onClick={() => setUseJs((v) => !v)} className={optionChip(useJs)}>
                       JS 渲染
                     </button>
+                    <button type="button" aria-expanded={schemaOpen} disabled={busy} onClick={() => setSchemaOpen((v) => !v)} className={optionChip(schemaOpen || !!schemaText.trim())}>
+                      字段 Schema{schemaText.trim() ? " ✓" : ""}
+                    </button>
                   </div>
+                  {schemaOpen && (
+                    <div className="mt-3 rounded-lg border border-border bg-card/50 p-2.5">
+                      <p className="mb-1.5 text-[11px] text-muted-foreground">
+                        可选：JSON 字段数组，每项 {"{name, type, required, description, example}"}；填写后提取会做类型校验并保存字段级证据
+                      </p>
+                      <Textarea
+                        value={schemaText}
+                        onChange={(e) => setSchemaText(e.target.value)}
+                        placeholder={'[{"name":"title","type":"string","required":true,"description":"标题"}]'}
+                        className="min-h-[72px] font-mono text-[11px]"
+                        disabled={busy}
+                        aria-label="字段Schema JSON"
+                      />
+                    </div>
+                  )}
                 </div>
                 <Button
                   size="lg"
