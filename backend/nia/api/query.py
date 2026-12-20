@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from nia.utils.config import Config
 from nia.utils.timeutil import utcnow
+from nia.api.prerequisites import require_llm_configured
 
 logger = logging.getLogger(__name__)
 
@@ -67,14 +68,16 @@ async def _recent_history() -> list[dict]:
         return []
 
 
-async def _save_history(question: str, answer: str, sources: list) -> None:
+async def _save_history(question: str, answer: str, sources: list) -> list[str]:
+    message_ids: list[str] = []
     def _write():
         from uuid import uuid4
         collection = _get_db()
         now = utcnow()
+        message_ids.extend([str(uuid4()), str(uuid4())])
         collection.insert_many("chat_history", [
-            {"id": str(uuid4()), "role": "user", "content": question, "sources": None, "created_at": now},
-            {"id": str(uuid4()), "role": "assistant", "content": answer, "sources": sources, "created_at": now},
+            {"id": message_ids[0], "role": "user", "content": question, "sources": None, "created_at": now},
+            {"id": message_ids[1], "role": "assistant", "content": answer, "sources": sources, "created_at": now},
         ])
         total = collection.count("chat_history")
         if total > CHAT_HISTORY_MAX * 2:
@@ -86,10 +89,12 @@ async def _save_history(question: str, answer: str, sources: list) -> None:
 
     try:
         await _run_sync(_write)
+        return message_ids
     except SQLAlchemyError as e:
         logger.warning(f"Failed to save chat history: {e}")
     except Exception as e:
         logger.warning(f"Failed to save chat history: {e}")
+    return []
 
 
 _rag_backoff_until = 0.0
@@ -132,6 +137,7 @@ async def _try_rag(question: str, history: list[dict] | None = None) -> dict | N
 @router.post("")
 async def query_smart(req: QueryRequest):
     """智能问答：先尝试 RAG 检索，相关性不足或检索不可用时降级为普通聊天。"""
+    require_llm_configured()
     question = req.question
     answer = ""
     sources: list = []
@@ -183,58 +189,52 @@ async def query_stream(req: QueryRequest):
     检索无结果时降级为普通聊天流（mode=chat）。结束后落聊天历史。
     """
     from fastapi.responses import StreamingResponse
+    require_llm_configured()
 
     async def generator():
         answer_parts: list[str] = []
         sources: list = []
         mode = "chat"
+        failed = False
         history = await _recent_history()
         try:
             from nia.rag.rag_engine import aget_rag_engine
 
-            try:
+            # 限制模型加载、检索和回答的总耗时；客户端会保留已经收到的片段。
+            async with asyncio.timeout(max(5.0, Config.RAG_TIMEOUT + Config.LLM_TIMEOUT)):
                 engine = await aget_rag_engine()
                 async for chunk in engine.aquery_stream(req.question, history=history):
                     if chunk["type"] == "sources":
                         sources = chunk.get("sources") or []
-                        mode = "rag"
-                        yield f"data: {json.dumps({'type': 'sources', 'sources': sources, 'relevance': chunk.get('relevance', 0.0), 'debug': chunk.get('debug', {})}, ensure_ascii=False)}\n\n"
                     elif chunk["type"] == "delta":
                         answer_parts.append(chunk["text"])
-                        yield f"data: {json.dumps({'type': 'delta', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
                     elif chunk["type"] == "done":
                         mode = chunk.get("mode", mode)
+                        continue  # 落库结果和消息主键随最终 done 一起返回。
                     elif chunk["type"] == "error":
-                        yield f"data: {json.dumps({'type': 'error', 'message': chunk['message']}, ensure_ascii=False)}\n\n"
-            except asyncio.TimeoutError:
-                yield "data: {\"type\": \"error\", \"message\": \"回答超时\"}\n\n"
-            except Exception as e:
-                logger.warning(f"stream query failed: {e}")
-                yield f"data: {json.dumps({'type': 'error', 'message': str(e)[:200]}, ensure_ascii=False)}\n\n"
+                        failed = True
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                    if failed:
+                        break
+        except asyncio.TimeoutError:
+            failed = True
+            yield 'data: {"type": "error", "message": "回答超时，已保留收到的内容，请稍后重试"}\n\n'
+        except Exception as e:
+            failed = True
+            logger.warning("stream query failed: %s", e)
+            yield 'data: {"type": "error", "message": "检索或模型服务不可用，请检查系统设置后重试"}\n\n'
 
-            answer = "".join(answer_parts)
-            # 无检索结果的兜底：普通聊天（流式路径引擎已处理；此处只兜 error 空答案）
-            if not answer.strip():
-                try:
-                    llm = _get_ai_client()
-                    answer = await llm.achat(
-                        [
-                            {"role": "system", "content": "你是一个智能助手。用中文回答用户的问题，回答要简洁准确。"},
-                            *history,
-                            {"role": "user", "content": req.question},
-                        ],
-                        temperature=0.7,
-                    )
-                    mode = "chat"
-                    yield f"data: {json.dumps({'type': 'delta', 'text': answer}, ensure_ascii=False)}\n\n"
-                except Exception as e:
-                    logger.error(f"LLM chat fallback failed: {e}")
-
-            if answer.strip():
-                await _save_history(req.question, answer, sources)
-            yield f"data: {json.dumps({'type': 'done', 'mode': mode}, ensure_ascii=False)}\n\n"
-        finally:
-            yield "data: [DONE]\n\n"
+        answer = "".join(answer_parts)
+        if not failed and not answer.strip():
+            failed = True
+            yield 'data: {"type": "error", "message": "模型没有返回回答，请重试"}\n\n'
+        message_ids = await _save_history(req.question, answer, sources) if not failed else []
+        result = {
+            "type": "done", "mode": "error" if failed else mode,
+            "history_saved": bool(message_ids), "message_ids": message_ids,
+        }
+        yield f"data: {json.dumps(result, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
 
     return StreamingResponse(
         generator(),
@@ -278,7 +278,7 @@ async def get_chat_history(limit: int = Query(50, ge=1, le=200)):
         return {"history": messages, "count": len(messages)}
     except SQLAlchemyError as e:
         logger.warning(f"Failed to read chat history: {e}")
-        return {"history": [], "count": 0}
+        raise HTTPException(503, "无法读取聊天历史，请检查 MySQL 连接后重试") from e
 
 
 @router.delete("/history")

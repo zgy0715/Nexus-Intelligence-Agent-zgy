@@ -111,7 +111,7 @@ async def get_data_stats():
         with db.engine.connect() as conn:
             total = int(conn.execute(select(func.count()).select_from(table)).scalar_one())
             domains = int(conn.execute(select(func.count(func.distinct(table.c.domain)))).scalar_one())
-            chars = int(conn.execute(select(func.coalesce(func.sum(func.length(table.c.content)), 0))).scalar_one())
+            chars = int(conn.execute(select(func.coalesce(func.sum(func.char_length(table.c.content)), 0))).scalar_one())
             latest = conn.execute(select(func.max(table.c.created_at))).scalar_one()
         return {
             "total": total,

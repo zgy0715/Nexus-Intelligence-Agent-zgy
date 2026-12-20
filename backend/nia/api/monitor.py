@@ -37,8 +37,10 @@ async def _run(fn, *args):
 def _queue_pending() -> int:
     """队列中等待/进行中的任务数（真实值，不再硬编码 0）。"""
     from nia.api.crawl import _active_tasks
+    from nia.api.agent import _active_runs
+    from nia.api.schedules import _running
 
-    return _active_tasks()
+    return _active_tasks() + _active_runs() + len(_running)
 
 
 @router.get("/stats")
@@ -48,7 +50,7 @@ async def get_monitor_stats():
         stats = await _run(report.get_task_stats)
     except Exception as e:
         logger.warning(f"monitor stats failed: {e}")
-        stats = {"total": 0, "success_rate": 0, "llm_calls": 0, "avg_llm_time_ms": 0}
+        stats = {"total": 0, "success_rate": 0, "llm_calls": 0, "avg_llm_time_ms": 0, "degraded": True}
 
     try:
         pending = _queue_pending()

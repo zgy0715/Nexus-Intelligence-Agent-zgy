@@ -18,13 +18,15 @@ from typing import AsyncGenerator
 from urllib.parse import urljoin, urlparse
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from nia.utils.config import Config
 from nia.utils.timeutil import utcnow
 from nia.utils.url_safety import is_safe_url
+from nia.api.prerequisites import require_llm_configured
+from nia.crawler.models import PagePersistenceResult
 
 logger = logging.getLogger(__name__)
 
@@ -142,14 +144,14 @@ def _publish_progress(task_id: str, step: str, progress: int, message: str, stat
 def _gc_tasks() -> None:
     if len(_tasks) <= _MAX_TASKS_IN_MEMORY:
         return
-    finished = [tid for tid, t in _tasks.items() if t.get("status") in ("completed", "failed", "cancelled")]
+    finished = [tid for tid, t in _tasks.items() if t.get("status") in ("completed", "partial", "failed", "cancelled")]
     for tid in finished[: len(_tasks) - _MAX_TASKS_IN_MEMORY]:
         _tasks.pop(tid, None)
 
 
 def _active_tasks() -> int:
     return sum(1 for t in list(_tasks.values()) + list(_batches.values())
-               if t.get("status") not in ("completed", "failed", "cancelled"))
+               if t.get("status") not in ("completed", "partial", "failed", "cancelled"))
 
 
 # ── 爬取核心逻辑 ─────────────────────────────────────────────────
@@ -625,7 +627,7 @@ def _persist_page(
     task_id: str = "",
     method: str = "batch",
     parent_url: str = "",
-) -> str:
+) -> PagePersistenceResult:
     """把抓取到的页面存入 crawled_data 并建立 RAG 索引（同步，executor 中调用）。
 
     metadata.task_id 记录数据归属，删除任务时据此精确清理，避免误删
@@ -658,7 +660,7 @@ def _persist_page(
         })
     except Exception as e:
         logger.warning(f"persist batch page failed: {e}")
-        return data_id
+        return PagePersistenceResult(error="页面未保存：数据库不可用，请检查 MySQL 后重试")
     # 入库成功即建索引（失败仅告警，不影响爬取主流程）
     try:
         from nia.rag.rag_engine import get_rag_engine
@@ -666,14 +668,51 @@ def _persist_page(
         get_rag_engine().index_data(url=page_url, title=title, content=content, crawled_data_id=data_id)
     except Exception as e:
         logger.warning(f"batch page RAG indexing failed for {page_url}: {e}")
-    return data_id
+        return PagePersistenceResult(data_id=data_id, stored=True, error="正文已保存，但检索索引构建失败；修复模型后可重建索引")
+    return PagePersistenceResult(data_id=data_id, stored=True, indexed=True)
+
+
+class PageSink:
+    """按本次任务主键保存字段，避免覆盖其它任务抓到的同 URL 记录。"""
+
+    def __init__(self, task_id: str, method: str):
+        self.task_id = task_id
+        self.method = method
+        self.page_ids: dict[str, str] = {}
+
+    async def on_page(self, page) -> PagePersistenceResult:
+        result = await asyncio.to_thread(
+            _persist_page, page.url, page.title, page.text, page.html,
+            self.task_id, self.method, page.parent_url,
+        )
+        if result.stored:
+            self.page_ids[page.url] = result.data_id
+        return result
+
+    async def on_finding(self, finding) -> None:
+        data_id = self.page_ids.get(finding.url)
+        if not data_id:
+            raise RuntimeError("正文尚未保存，无法保存结构化结果")
+
+        def _update():
+            db = _get_db()
+            table = db.table("crawled_data")
+            with db.engine.begin() as conn:
+                result = conn.execute(
+                    table.update().where(table.c.id == data_id).values(extracted_data=finding.data)
+                )
+                if not result.rowcount:
+                    raise RuntimeError("页面记录已不存在")
+
+        await asyncio.to_thread(_update)
 
 
 def _batch_emit(task_id: str, ev: dict) -> None:
     b = _batches.get(task_id)
     if b is None:
         return
-    b["events"].append(ev)
+    b["event_seq"] = b.get("event_seq", 0) + 1
+    b["events"].append({**ev, "seq": b["event_seq"]})
     if len(b["events"]) > _MAX_HISTORY:
         del b["events"][: len(b["events"]) - _MAX_HISTORY]
 
@@ -685,19 +724,13 @@ class CrawlCancelled(Exception):
 async def _run_batch(task_id: str, req: "BatchCrawlRequest") -> None:
     from nia.crawler import CrawlConfig, CrawlEngine
 
-    loop = asyncio.get_running_loop()
-
     async def cb(ev: dict):
         b = _batches.get(task_id)
         if b is not None and b.get("cancel_requested"):
             raise CrawlCancelled()
         _batch_emit(task_id, ev)
 
-    async def on_page(page):
-        # 持久化放到线程池，避免阻塞事件循环
-        await loop.run_in_executor(
-            None, _persist_page, page.url, page.title, page.text, "", task_id, "batch", page.parent_url
-        )
+    sink = PageSink(task_id, "batch")
 
     cfg = CrawlConfig(
         max_depth=req.max_depth,
@@ -706,10 +739,15 @@ async def _run_batch(task_id: str, req: "BatchCrawlRequest") -> None:
         use_js=req.use_js,
     )
     status = "failed"
+    stats: dict = {}
     try:
-        result = await CrawlEngine(cfg).crawl(req.seeds, req.instruction, progress_cb=cb, on_page=on_page)
+        result = await CrawlEngine(cfg).crawl(
+            req.seeds, req.instruction, progress_cb=cb, on_page=sink.on_page, on_finding=sink.on_finding,
+        )
+        stats = result["stats"]
+        _batches[task_id]["stats"] = stats
         _batch_emit(task_id, {"event": "result", **result})
-        status = "completed"
+        status = result["status"]
     except CrawlCancelled:
         logger.info(f"batch crawl {task_id} cancelled by user")
         _batch_emit(task_id, {"event": "cancelled"})
@@ -727,8 +765,8 @@ async def _run_batch(task_id: str, req: "BatchCrawlRequest") -> None:
         # 批量任务落 crawl_tasks：监控统计/时间序列/结果列表才有数据
         def _persist_task():
             events = (b or {}).get("events") or []
-            pages = sum(1 for e in events if e.get("event") == "page")
-            findings = sum(1 for e in events if e.get("event") == "finding")
+            pages = stats.get("pages_crawled", sum(1 for e in events if e.get("event") == "page"))
+            findings = stats.get("findings", sum(1 for e in events if e.get("event") == "finding"))
             elapsed = next(
                 (e.get("elapsed") for e in reversed(events) if e.get("event") == "done"), None
             )
@@ -741,6 +779,7 @@ async def _run_batch(task_id: str, req: "BatchCrawlRequest") -> None:
                 "progress": 100,
                 "step": "done",
                 "message": f"批量爬取：{pages} 页 / {findings} 发现",
+                "stats": stats,
                 "domain": urlparse((req.seeds or [""])[0]).netloc,
                 "crawl_time_ms": int(float(elapsed) * 1000) if elapsed else None,
                 "created_at": b.get("created_at") or utcnow().isoformat(),
@@ -755,6 +794,8 @@ async def _run_batch(task_id: str, req: "BatchCrawlRequest") -> None:
 @router.post("/batch")
 async def create_batch_crawl(req: BatchCrawlRequest):
     """并发批量 / 整站爬取，立即返回 task_id，进度经 /batch/{id}/stream 推送。"""
+    if req.instruction.strip():
+        require_llm_configured()
     if _active_tasks() >= Config.MAX_CONCURRENT_CRAWLS:
         raise HTTPException(429, f"同时运行的爬取任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
 
@@ -770,7 +811,7 @@ async def create_batch_crawl(req: BatchCrawlRequest):
     if len(_batches) > 50:
         finished = [
             tid for tid, b in _batches.items()
-            if b.get("status") in ("completed", "failed", "cancelled")
+            if b.get("status") in ("completed", "partial", "failed", "cancelled")
         ]
         for tid in finished[: len(_batches) - 50]:
             _batches.pop(tid, None)
@@ -790,30 +831,36 @@ async def cancel_batch_crawl(task_id: str):
 
 
 @router.get("/batch/{task_id}/stream")
-async def stream_batch(task_id: str):
+async def stream_batch(task_id: str, last_event_id: str | None = Header(default=None, alias="Last-Event-ID")):
     """SSE 推送批量爬取进度（page/finding/done/result）。"""
     if task_id not in _batches:
         raise HTTPException(404, "任务不存在或已过期")
 
     async def event_generator():
-        idx = 0
+        cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else 0
         deadline = time.monotonic() + _STREAM_WALL_LIMIT
+        last_activity = time.monotonic()
         while True:
             b = _batches.get(task_id)
             if b is not None:
-                while idx < len(b["events"]):
-                    ev = b["events"][idx]
-                    idx += 1
+                for ev in list(b["events"]):
+                    if ev["seq"] <= cursor:
+                        continue
+                    cursor = ev["seq"]
                     if ev.get("event") == "_eof":
                         yield "data: [DONE]\n\n"
                         return
-                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                if b.get("status") in ("completed", "failed", "cancelled"):
+                    yield f"id: {cursor}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    last_activity = time.monotonic()
+                if b.get("status") in ("completed", "partial", "failed", "cancelled"):
                     yield "data: [DONE]\n\n"
                     return
             if time.monotonic() > deadline:
                 yield "event: timeout\ndata: [DONE]\n\n"
                 return
+            if time.monotonic() - last_activity >= 15:
+                yield ": heartbeat\n\n"
+                last_activity = time.monotonic()
             await asyncio.sleep(0.3)
 
     return StreamingResponse(
@@ -839,9 +886,10 @@ async def get_task_status(task_id: str):
             "batch": True,
             "seeds": b.get("seeds"),
             "created_at": b.get("created_at"),
-            "pages": sum(1 for e in events if e.get("event") == "page"),
-            "findings": sum(1 for e in events if e.get("event") == "finding"),
-            "progress": 100 if b.get("status") in ("completed", "failed", "cancelled") else 0,
+            "stats": b.get("stats"),
+            "pages": (b.get("stats") or {}).get("pages_crawled", sum(1 for e in events if e.get("event") == "page")),
+            "findings": (b.get("stats") or {}).get("findings", sum(1 for e in events if e.get("event") == "finding")),
+            "progress": 100 if b.get("status") in ("completed", "partial", "failed", "cancelled") else 0,
         }
     doc = await asyncio.get_running_loop().run_in_executor(None, _load_task_from_db, task_id)
     if doc:

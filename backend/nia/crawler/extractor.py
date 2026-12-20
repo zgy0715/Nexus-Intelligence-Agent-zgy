@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 
 from nia.ai.llm_client import LLMClient
@@ -42,7 +43,10 @@ class StructuredExtractor:
         if not instruction or not page.text:
             return Finding(url=page.url, title=page.title, data={}, summary="")
 
-        cached = await self._cache.get(page.url, instruction)
+        # 同 URL 的正文更新后，不能继续使用旧正文的结构化结果。
+        fingerprint = hashlib.sha256(page.text.encode("utf-8")).hexdigest()
+        cache_instruction = f"{instruction}\ncontent-sha256:{fingerprint}"
+        cached = await self._cache.get(page.url, cache_instruction)
         if cached is not None:
             return Finding(
                 url=page.url,
@@ -77,7 +81,7 @@ class StructuredExtractor:
             return Finding(url=page.url, title=page.title, data={}, summary="模型未返回可解析的 JSON")
 
         finding = Finding(url=page.url, title=page.title, data=data, summary="")
-        await self._cache.set(page.url, instruction, {"data": data, "summary": ""})
+        await self._cache.set(page.url, cache_instruction, {"data": data, "summary": ""})
         return finding
 
     async def extract_many(self, pages: list[PageContent], instruction: str) -> list[Finding]:

@@ -22,6 +22,7 @@ class CrawlConfig:
     request_timeout: float = field(default_factory=lambda: Config.CRAWL_REQUEST_TIMEOUT)
     max_retries: int = field(default_factory=lambda: Config.CRAWL_MAX_RETRIES)
     cache_ttl: int = field(default_factory=lambda: Config.AI_CACHE_DAYS * 86400)
+    html_cache_ttl: int = field(default_factory=lambda: Config.CRAWL_HTML_CACHE_TTL)
     # httpx 正文过短时是否回退到 JS 渲染（启发式）
     js_fallback: bool = False
     js_fallback_min_chars: int = 500
@@ -81,3 +82,23 @@ class Finding:
             "data": self.data,
             "summary": self.summary,
         }
+
+
+@dataclass
+class PagePersistenceResult:
+    """分别报告页面落库和索引结果，不把抓取成功等同于持久化成功。"""
+
+    data_id: str = ""
+    stored: bool = False
+    indexed: bool = False
+    error: str = ""
+
+
+def crawl_status(stats: dict) -> str:
+    if not stats.get("pages_crawled"):
+        return "failed"
+    if stats.get("storage_errors") and not stats.get("pages_stored"):
+        return "failed"
+    if any(stats.get(key, 0) for key in ("page_errors", "storage_errors", "index_errors", "extraction_errors")):
+        return "partial"
+    return "completed"

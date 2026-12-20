@@ -28,6 +28,7 @@ from nia.agent.state import AgentState
 from nia.crawler.models import CrawlConfig
 from nia.utils.config import Config
 from nia.utils.url_safety import is_safe_url
+from nia.api.prerequisites import require_llm_configured
 
 logger = logging.getLogger(__name__)
 
@@ -236,23 +237,32 @@ async def _runner(run_id: str) -> None:
     run = _runs[run_id]
 
     # v3.2：Agent 抓到的页面落库 + RAG 索引（打通「Agent 采集 → 语义问答」闭环）。
-    # metadata.task_id = run_id，删除时可按 run 精确清理；raw_html 留空避免大 HTML 撑库。
+    # 保存原始 HTML，供数据详情预览；持久化失败通过事件和最终状态反馈。
     from nia.api.crawl import _persist_page
 
     async def on_page(page) -> None:
-        await asyncio.get_running_loop().run_in_executor(
+        result = await asyncio.get_running_loop().run_in_executor(
             None,
             _persist_page,
             page.url,
             page.title,
             page.text,
-            "",
+            page.html,
             run.state.run_id,
             "agent",
         )
+        if not result.stored:
+            run.state.storage_errors += 1
+        elif not result.indexed:
+            run.state.index_errors += 1
+        if result.error:
+            _emit(run, AgentEvent("observation", {
+                "tool": "persist_page",
+                "result": {"url": page.url, "stored": result.stored, "indexed": result.indexed, "warning": result.error},
+            }))
 
-    agent = AutonomousCrawlAgent(run.state, run.config, on_page=on_page)
     try:
+        agent = AutonomousCrawlAgent(run.state, run.config, on_page=on_page)
         async for ev in agent.run():
             _emit(run, ev)
     except asyncio.CancelledError:
@@ -300,6 +310,7 @@ def _sse_frame(payload: dict) -> str:
 @router.post("")
 async def start_agent(req: AgentRequest):
     """启动一个自主爬取 Agent，立即返回 run_id。"""
+    require_llm_configured()
     if _active_runs() >= Config.MAX_CONCURRENT_CRAWLS:
         raise HTTPException(429, f"同时运行的 Agent 任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
 
@@ -349,15 +360,14 @@ async def stream_agent(run_id: str, last_event_id: str | None = Header(default=N
 
 
 async def _stream_from_memory(run: AgentRun, after_seq: int):
-    # 事件 i 的 seq = run.dropped + i + 1，故续传起点（列表下标）= after_seq - run.dropped
-    idx = max(0, after_seq - run.dropped) if after_seq else 0
+    # 以绝对序号续传，缓冲裁剪后不能再把列表下标当作全局序号。
+    cursor = after_seq
     deadline = time.monotonic() + _STREAM_WALL_LIMIT
     while True:
-        if idx < run.dropped:  # 缓冲区被裁剪过，跳到现存最早事件
-            idx = run.dropped
-        while idx < run.dropped + len(run.events):
-            ev = run.events[idx - run.dropped]
-            idx += 1
+        for ev in list(run.events):
+            if ev.seq <= cursor:
+                continue
+            cursor = ev.seq
             if ev.type is AgentEventType.EOF:
                 yield "data: [DONE]\n\n"
                 return
@@ -455,4 +465,4 @@ async def list_agent_runs(limit: int = Query(20, ge=1, le=100)):
         return {"runs": get_db().list("agent_runs", order_by="created_at", limit=limit, exclude=("report", "findings"))}
     except Exception as e:
         logger.warning(f"list agent runs failed: {e}")
-        return {"runs": []}
+        raise HTTPException(503, "无法读取历史运行，请检查 MySQL 连接后重试") from e

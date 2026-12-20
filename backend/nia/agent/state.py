@@ -27,6 +27,8 @@ class AgentState:
     pages_used: int = 0
     steps_used: int = 0
     no_progress_streak: int = 0
+    storage_errors: int = 0
+    index_errors: int = 0
 
     status: str = "running"  # running | finished | budget_exhausted | cancelled | error
     report: str = ""
@@ -98,6 +100,8 @@ class AgentState:
             "status": self.status,
             "pages_used": self.pages_used,
             "steps_used": self.steps_used,
+            "storage_errors": self.storage_errors,
+            "index_errors": self.index_errors,
             "findings": findings,
             "finding_count": len(self.findings),
             "report": self.report,

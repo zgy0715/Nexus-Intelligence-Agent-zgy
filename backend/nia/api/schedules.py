@@ -12,10 +12,12 @@ from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import SQLAlchemyError
 
 from nia.storage.database import get_db
 from nia.utils.timeutil import utcnow
 from nia.utils.url_safety import is_safe_url
+from nia.api.prerequisites import require_llm_configured
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +25,14 @@ router = APIRouter(prefix="/api/schedules", tags=["schedules"])
 
 _TICK_SECONDS = 30.0
 _running: set[str] = set()
+
+
+async def _run_db(fn):
+    try:
+        return await asyncio.to_thread(fn)
+    except SQLAlchemyError as e:
+        logger.warning("schedule database operation failed: %s", e)
+        raise HTTPException(503, "数据库不可用，请检查 MySQL 连接后重试") from e
 
 
 class ScheduleRequest(BaseModel):
@@ -83,11 +93,13 @@ async def list_schedules():
         return {"schedules": await asyncio.get_running_loop().run_in_executor(None, _read)}
     except Exception as e:
         logger.warning(f"list schedules failed: {e}")
-        return {"schedules": []}
+        raise HTTPException(503, "无法读取定时任务，请检查 MySQL 连接后重试") from e
 
 
 @router.post("")
 async def create_schedule(req: ScheduleRequest):
+    if req.instruction.strip():
+        require_llm_configured()
     doc = {
         "id": uuid.uuid4().hex,
         **req.model_dump(),
@@ -100,7 +112,7 @@ async def create_schedule(req: ScheduleRequest):
     def _write():
         get_db().insert("crawl_schedules", doc)
 
-    await asyncio.get_running_loop().run_in_executor(None, _write)
+    await _run_db(_write)
     return _serialize(doc)
 
 
@@ -119,7 +131,7 @@ async def update_schedule(schedule_id: str, req: SchedulePatch):
             db.upsert("crawl_schedules", {"id": schedule_id, **patch})
         return _serialize(db.get("crawl_schedules", id=schedule_id))
 
-    updated = await asyncio.get_running_loop().run_in_executor(None, _update)
+    updated = await _run_db(_update)
     if updated is None:
         raise HTTPException(404, "定时任务不存在")
     return updated
@@ -130,7 +142,7 @@ async def delete_schedule(schedule_id: str):
     def _delete():
         return get_db().delete("crawl_schedules", filters={"id": schedule_id})
 
-    deleted = await asyncio.get_running_loop().run_in_executor(None, _delete)
+    deleted = await _run_db(_delete)
     if not deleted:
         raise HTTPException(404, "定时任务不存在")
     return {"message": "已删除"}
@@ -141,7 +153,7 @@ async def run_schedule_now(schedule_id: str):
     def _read():
         return get_db().get("crawl_schedules", id=schedule_id)
 
-    doc = await asyncio.get_running_loop().run_in_executor(None, _read)
+    doc = await _run_db(_read)
     if not doc:
         raise HTTPException(404, "定时任务不存在")
     if schedule_id in _running:
@@ -154,7 +166,7 @@ async def run_schedule_now(schedule_id: str):
 
 
 async def _run_schedule(doc: dict) -> None:
-    from nia.api.crawl import _persist_page
+    from nia.api.crawl import PageSink
     from nia.crawler import CrawlConfig, CrawlEngine
 
     schedule_id = doc["id"]
@@ -170,16 +182,18 @@ async def _run_schedule(doc: dict) -> None:
             max_pages=doc.get("max_pages") or 20,
             same_domain_only=bool(doc.get("same_domain_only", True)),
             use_js=bool(doc.get("use_js")),
+            # 监控需要重新检查远端内容，不能复用默认一天的演示缓存。
+            html_cache_ttl=0,
         )
-
-        async def on_page(page):
-            await loop.run_in_executor(
-                None, _persist_page, page.url, page.title, page.text, "", run_id, "schedule", page.parent_url
-            )
+        if doc.get("instruction"):
+            require_llm_configured()
+        sink = PageSink(run_id, "schedule")
 
         result = await CrawlEngine(cfg).crawl(
-            doc.get("seeds") or [], doc.get("instruction") or "", on_page=on_page
+            doc.get("seeds") or [], doc.get("instruction") or "",
+            on_page=sink.on_page, on_finding=sink.on_finding,
         )
+        status = result["status"]
         logger.info(
             "schedule %s run done: %s pages", schedule_id, result["stats"]["pages_crawled"]
         )
