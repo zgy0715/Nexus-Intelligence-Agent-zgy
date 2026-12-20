@@ -37,6 +37,8 @@ class AgentState:
 
     # 累计 token 用量（v3：随 finish 落库，agent_runs 的 extra JSON 兜底列承接）
     usage: dict = field(default_factory=lambda: {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+    # 任务创建参数快照（落库 extra 列；任务中心详情展示与重试使用）
+    task_config: dict = field(default_factory=dict)
 
     cancel_flag: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -107,5 +109,6 @@ class AgentState:
             "report": self.report,
             "error": self.error,
             "usage": self.usage,
+            "task_config": self.task_config,
             "created_at": self.created_at,
         }

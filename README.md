@@ -129,7 +129,10 @@ JS 渲染（抓重 JS 站点时勾选）：`python -m playwright install chromiu
 | GET | `/api/crawl/results` · `/{task_id}/progress` | 结果分页 / SSE 进度 |
 | DELETE | `/api/crawl/{task_id}` | 删除任务及其全部数据（含向量/BM25 清理） |
 | POST | `/api/crawl/batch/{id}/cancel` | 取消批量任务 |
-| GET | `/api/crawl/batch/{id}/stream` | 批量 SSE 进度 |
+| GET | `/api/crawl/batch/{id}/stream` | 批量 SSE 进度（支持 `after` / Last-Event-ID 续传） |
+| GET | `/api/tasks` · `/api/tasks/{id}` | **统一任务中心**：Agent / 批量 / 单页任务列表与详情（重启中断识别） |
+| GET | `/api/tasks/{id}/events` | 统一事件回放（分页；事件过期回退保存的报告与快照） |
+| POST | `/api/tasks/{id}/retry` | 按原任务保存的配置重试（新任务记录 `retry_of`） |
 | POST | `/api/query` · `/api/query/stream` | 问答 / **流式问答**（多轮上下文） |
 | GET/DELETE | `/api/query/history` | 聊天历史 |
 | GET | `/api/data` · `/api/data/{id}` | 数据浏览（详情含 raw_html） |
@@ -148,7 +151,8 @@ JS 渲染（抓重 JS 站点时勾选）：`python -m playwright install chromiu
 2. **批量爬取页**：指令台填 URL → 爬取中顶部流光进度 + 计数滚动 → 抓取即入库可问答
 3. **语义问答**：基于全部已采集内容流式作答，来源可溯
 4. **数据浏览**：JSON 树 / 正文 / 原始 HTML 沙箱预览
-5. **任务监控**：14 天任务量/成功率时间序列 + 域名分布
+5. **任务中心**（`/tasks`）：统一查看 Agent / 批量 / 单页任务；`/tasks/{id}` 刷新或切页后可恢复快照、续接实时事件，事件过期仍可看报告，并可复制配置或按原配置重试
+6. **任务监控**：14 天任务量/成功率时间序列 + 域名分布
 
 ## 生产部署
 
@@ -159,12 +163,12 @@ JS 渲染（抓重 JS 站点时勾选）：`python -m playwright install chromiu
 后端自带离线单元测试（不依赖 MySQL / Redis / DeepSeek / 外网 DNS）：
 
 ```bash
-cd backend && python -m pytest        # 98 项：采集管线 / API 错误与事件续传 / SSRF 五层防御 / 上下文压缩 / Agent 主循环集成 / 状态去重 / BM25 / JSON 宽松解析 / 工具 schema
+cd backend && python -m pytest        # 111 项：采集管线 / API 错误与事件续传 / 统一任务与恢复重试 / SSRF 五层防御 / 上下文压缩 / Agent 主循环集成 / 状态去重 / BM25 / JSON 宽松解析 / 工具 schema
 python verify.py                      # 端到端自检（依赖 + RAG 冒烟 + 基础设施连通性）
 python scripts/e2e_check.py           # 29 项全模块在线检验（需服务在跑 + API Key：Agent 实跑/问答/导出/定时/取消/图谱/成本）
 ```
 
-前端：`npm test`（25 项离线回归，涵盖问答异常/停止、任务状态和错误提示）· `npm run check`（tsc）· `npm run lint` · `npm run build`。
+前端：`npm test`（36 项离线回归，涵盖问答异常/停止、任务状态、任务中心恢复与错误提示）· `npm run check`（tsc）· `npm run lint` · `npm run build`。
 CI（`.github/workflows/ci.yml`）自动跑：后端 pytest + 前端测试/tsc/eslint/build，全绿才算通过。
 
 产品体验审查、本次修复和下一阶段的建议见 [产品审查报告](docs/product-review.md)。
@@ -175,6 +179,15 @@ CI（`.github/workflows/ci.yml`）自动跑：后端 pytest + 前端测试/tsc/e
 - **只读分享页**：报告/大屏生成公开只读链接，便于分享分发。
 
 ## 更新日志
+
+### 2026-12-20 — 任务中心与恢复（阶段 B-1：可靠任务）
+
+- **统一任务视图**：新增 `GET /api/tasks`、`GET /api/tasks/{id}`，聚合 `agent_runs` 与 `crawl_tasks`（自主 Agent / 批量整站 / 单页），状态归一为 `running / queued / completed / partial / failed / cancelled / interrupted`
+- **重启与刷新恢复**：任务创建时先落初始快照与完整配置（Agent 目标/种子/预算，批量 seeds/深度/页数/同域/指令）；数据库显示运行中但本进程无运行实例时显示为 `interrupted` 而不是永远"运行中"
+- **任务详情页 `/tasks/:taskId`**：以服务端快照为准 → 分页回放事件 → 仍在运行时从最后 seq 续接 SSE（新增 `after` 查询参数），支持取消、复制配置、按原配置重试（新任务记录 `retry_of`；连续点击防重）
+- **事件保留口径一致**：Agent 报告/发现/状态长期在 MySQL，事件默认保留 24 小时；事件过期后回放返回 `events_expired` 与保存的 `snapshot`（报告/发现/状态），前端历史回放恢复报告并提示"事件已过期"，不再停在运行中；批量/单页事件过期时展示数据库快照与统计
+- **事件分页**：`/api/agent/{id}/events` 与 `/api/tasks/{id}/events` 支持 `after/limit`、`next_after/has_more/incomplete`，超长任务不会静默丢失后半段
+- **测试**：后端 98 → 111 项，前端 25 → 36 项；未做数据库结构迁移
 
 ### 2026-11-22 — v4.1：安全加固 + 定时采集 + 可视化大屏 + 测试体系
 

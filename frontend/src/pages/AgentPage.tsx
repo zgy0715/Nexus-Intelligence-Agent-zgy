@@ -7,6 +7,7 @@
  */
 
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { History, Lightbulb, Link2, Minus, Play, Plus, Square, Target } from "lucide-react";
 import type { AgentStartParams } from "@/api/client";
 import { Button } from "@/components/ui/Button";
@@ -39,6 +40,7 @@ const STATUS_BADGE: Record<string, { text: string; className: string }> = {
   partial: { text: "部分完成", className: "text-amber-600" },
   budget_exhausted: { text: "预算耗尽", className: "text-amber-600" },
   no_progress: { text: "无新进展", className: "text-amber-600" },
+  interrupted: { text: "已中断", className: "text-amber-600 border-amber-500/30 bg-amber-500/10" },
 };
 
 function Stepper({
@@ -187,17 +189,28 @@ export default function AgentPage() {
       {showRuntime ? (
         <div className="space-y-5">
           {snapshot.replaying && (
-            <div className="flex items-center justify-between rounded-lg border border-blue-500/30 bg-blue-500/10 px-4 py-2 text-sm text-blue-600 dark:text-blue-400">
-              <span>正在回放历史运行 {snapshot.runId?.slice(0, 8)}…（事件来自事件总线）</span>
-              <button
-                onClick={() => {
-                  reset();
-                  setMode("new");
-                }}
-                className="text-xs underline underline-offset-2"
-              >
-                退出回放
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-500/30 bg-blue-500/10 px-4 py-2 text-sm text-blue-600 dark:text-blue-400">
+              <span>
+                {snapshot.notice
+                  ? snapshot.notice
+                  : `正在回放历史运行 ${snapshot.runId?.slice(0, 8)}…（事件来自事件总线）`}
+              </span>
+              <span className="flex items-center gap-3 text-xs">
+                {snapshot.runId && (
+                  <Link to={`/tasks/${snapshot.runId}`} className="underline underline-offset-2">
+                    任务详情
+                  </Link>
+                )}
+                <button
+                  onClick={() => {
+                    reset();
+                    setMode("new");
+                  }}
+                  className="underline underline-offset-2"
+                >
+                  退出回放
+                </button>
+              </span>
             </div>
           )}
 

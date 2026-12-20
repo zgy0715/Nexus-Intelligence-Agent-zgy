@@ -58,6 +58,7 @@ class CrawlRequest(BaseModel):
     url: str
     instruction: str = Field(min_length=1, max_length=2000)
     use_js: bool = False
+    retry_of: str | None = Field(default=None, max_length=64)  # 任务中心重试创建时记录原任务
 
     @field_validator("url")
     @classmethod
@@ -82,16 +83,20 @@ def _get_db():
     return get_db()
 
 
-def _save_task(task: dict) -> None:
-    """保存任务状态到内存 + MySQL（隐藏内存专用的 history 字段）。"""
-    task_id = task["task_id"]
-    _tasks[task_id] = task
-    _gc_tasks()
+def _persist_task_row(task: dict) -> None:
+    """把任务状态写入 MySQL（隐藏内存专用的 history / events 字段）。"""
     try:
-        doc = {k: v for k, v in task.items() if k != "history"}
+        doc = {k: v for k, v in task.items() if k not in ("history", "events")}
         _get_db().upsert("crawl_tasks", doc)
     except Exception as e:
         logger.warning(f"Failed to save task to MySQL: {e}")
+
+
+def _save_task(task: dict) -> None:
+    """保存任务状态到内存 + MySQL。"""
+    _tasks[task["task_id"]] = task
+    _gc_tasks()
+    _persist_task_row(task)
 
 
 def _load_task_from_db(task_id: str) -> dict | None:
@@ -228,17 +233,20 @@ def _sync_fetch(url: str, use_js: bool) -> str:
 
 def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool) -> None:
     """同步执行爬取任务（在线程池中运行，不阻塞事件循环）。"""
+    existing = _tasks.get(task_id) or {}
     result = {
         "task_id": task_id,
+        "kind": "single",
         "url": url,
         "instruction": instruction,
         "use_js": use_js,
+        "retry_of": existing.get("retry_of"),
         "status": "running",
         "progress": 0,
-        "step": "",
+        "step": "fetch",
         "message": "",
-        "history": [],
-        "created_at": utcnow().isoformat(),
+        "history": existing.get("history") or [],
+        "created_at": existing.get("created_at") or utcnow().isoformat(),
     }
     _save_task(result)
 
@@ -356,6 +364,7 @@ def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool) -> None:
             "progress": 100,
             "step": "done",
             "message": "爬取完成！",
+            "finished_at": utcnow().isoformat(),
         })
 
     except Exception as e:
@@ -366,6 +375,7 @@ def _do_crawl(task_id: str, url: str, instruction: str, use_js: bool) -> None:
             "progress": 100,
             "step": "error",
             "message": str(e)[:200],
+            "finished_at": utcnow().isoformat(),
         })
         _publish_progress(task_id, "error", 100, f"失败: {str(e)[:200]}", status="failed")
 
@@ -419,11 +429,13 @@ async def create_crawl_task(req: CrawlRequest):
         raise HTTPException(429, f"同时运行的爬取任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
 
     task_id = str(uuid.uuid4())
-    _tasks[task_id] = {
+    task = {
         "task_id": task_id,
+        "kind": "single",
         "url": req.url,
         "instruction": req.instruction,
         "use_js": req.use_js,
+        "retry_of": req.retry_of,
         "status": "queued",
         "progress": 0,
         "step": "",
@@ -431,10 +443,13 @@ async def create_crawl_task(req: CrawlRequest):
         "history": [],
         "created_at": utcnow().isoformat(),
     }
-    loop = asyncio.get_running_loop()
+    _tasks[task_id] = task
+    cycle = asyncio.get_running_loop()
     global _main_loop
-    _main_loop = loop
-    fut = loop.run_in_executor(None, _do_crawl, task_id, req.url, req.instruction, req.use_js)
+    _main_loop = cycle
+    # 先落库：刷新/重启后任务中心仍能看到它（无运行实例时标记为已中断）
+    await cycle.run_in_executor(None, _persist_task_row, task)
+    fut = cycle.run_in_executor(None, _do_crawl, task_id, req.url, req.instruction, req.use_js)
     _crawl_futures.add(fut)
     fut.add_done_callback(_crawl_done)
     _gc_tasks()
@@ -573,6 +588,7 @@ class BatchCrawlRequest(BaseModel):
     max_depth: int = Field(0, ge=0, le=5)      # 0 = 仅抓给定 URL；>0 = 整站跟随链接
     max_pages: int = Field(20, ge=1, le=500)
     same_domain_only: bool = True
+    retry_of: str | None = Field(default=None, max_length=64)  # 任务中心重试创建时记录原任务
 
     @field_validator("seeds")
     @classmethod
@@ -714,7 +730,9 @@ def _batch_emit(task_id: str, ev: dict) -> None:
     b["event_seq"] = b.get("event_seq", 0) + 1
     b["events"].append({**ev, "seq": b["event_seq"]})
     if len(b["events"]) > _MAX_HISTORY:
-        del b["events"][: len(b["events"]) - _MAX_HISTORY]
+        overflow = len(b["events"]) - _MAX_HISTORY
+        del b["events"][:overflow]
+        b["dropped"] = b.get("dropped", 0) + overflow
 
 
 class CrawlCancelled(Exception):
@@ -762,19 +780,26 @@ async def _run_batch(task_id: str, req: "BatchCrawlRequest") -> None:
             b["status"] = status
         _batch_emit(task_id, {"event": "_eof"})
 
-        # 批量任务落 crawl_tasks：监控统计/时间序列/结果列表才有数据
+        # 批量任务落 crawl_tasks：监控统计/时间序列/结果列表/任务中心才有数据。
+        # 配置字段（seeds/max_depth/max_pages/retry_of 等）一并保存，供详情展示与重试。
         def _persist_task():
             events = (b or {}).get("events") or []
             pages = stats.get("pages_crawled", sum(1 for e in events if e.get("event") == "page"))
             findings = stats.get("findings", sum(1 for e in events if e.get("event") == "finding"))
             elapsed = next(
-                (e.get("elapsed") for e in reversed(events) if e.get("event") == "done"), None
+                (e.get("elapsed") for e in events if e.get("event") == "done"), None
             )
             _get_db().upsert("crawl_tasks", {
                 "task_id": task_id,
+                "kind": "batch",
                 "url": (req.seeds or [""])[0],
+                "seeds": list(req.seeds or []),
                 "instruction": req.instruction,
                 "use_js": req.use_js,
+                "max_depth": req.max_depth,
+                "max_pages": req.max_pages,
+                "same_domain_only": req.same_domain_only,
+                "retry_of": req.retry_of,
                 "status": status,
                 "progress": 100,
                 "step": "done",
@@ -782,7 +807,8 @@ async def _run_batch(task_id: str, req: "BatchCrawlRequest") -> None:
                 "stats": stats,
                 "domain": urlparse((req.seeds or [""])[0]).netloc,
                 "crawl_time_ms": int(float(elapsed) * 1000) if elapsed else None,
-                "created_at": b.get("created_at") or utcnow().isoformat(),
+                "created_at": (b or {}).get("created_at") or utcnow().isoformat(),
+                "finished_at": utcnow().isoformat(),
             })
 
         try:
@@ -800,12 +826,46 @@ async def create_batch_crawl(req: BatchCrawlRequest):
         raise HTTPException(429, f"同时运行的爬取任务已达上限（{Config.MAX_CONCURRENT_CRAWLS}），请稍后再试")
 
     task_id = str(uuid.uuid4())
+    created_at = utcnow().isoformat()
+    initial_doc = {
+        "task_id": task_id,
+        "kind": "batch",
+        "url": req.seeds[0],
+        "seeds": list(req.seeds),
+        "instruction": req.instruction,
+        "use_js": req.use_js,
+        "max_depth": req.max_depth,
+        "max_pages": req.max_pages,
+        "same_domain_only": req.same_domain_only,
+        "retry_of": req.retry_of,
+        "status": "running",
+        "progress": 0,
+        "step": "start",
+        "message": "任务已创建，准备抓取",
+        "domain": urlparse(req.seeds[0]).netloc,
+        "created_at": created_at,
+    }
     _batches[task_id] = {
         "status": "running",
         "events": [],
+        "dropped": 0,
         "seeds": req.seeds,
-        "created_at": utcnow().isoformat(),
+        "created_at": created_at,
+        "config": {
+            "seeds": list(req.seeds),
+            "instruction": req.instruction,
+            "use_js": req.use_js,
+            "max_depth": req.max_depth,
+            "max_pages": req.max_pages,
+            "same_domain_only": req.same_domain_only,
+            "retry_of": req.retry_of,
+        },
     }
+    # 先落初始快照：刷新/重启后任务仍能在任务中心找到（无运行实例时标记为已中断）
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, _get_db().upsert, "crawl_tasks", initial_doc)
+    except Exception as e:
+        logger.warning(f"persist initial batch task failed: {e}")
     asyncio.create_task(_run_batch(task_id, req))
     # 只清理已结束的批量任务，避免误删正在跑的任务流
     if len(_batches) > 50:
@@ -831,13 +891,18 @@ async def cancel_batch_crawl(task_id: str):
 
 
 @router.get("/batch/{task_id}/stream")
-async def stream_batch(task_id: str, last_event_id: str | None = Header(default=None, alias="Last-Event-ID")):
-    """SSE 推送批量爬取进度（page/finding/done/result）。"""
+async def stream_batch(
+    task_id: str,
+    after: int = Query(0, ge=0),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+):
+    """SSE 推送批量爬取进度（page/finding/done/result）。支持 after / Last-Event-ID 续传。"""
     if task_id not in _batches:
         raise HTTPException(404, "任务不存在或已过期")
 
     async def event_generator():
-        cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else 0
+        header_cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else 0
+        cursor = max(header_cursor, int(after or 0))
         deadline = time.monotonic() + _STREAM_WALL_LIMIT
         last_activity = time.monotonic()
         while True:

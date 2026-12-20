@@ -19,6 +19,7 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { PageHeader } from "@/components/PageHeader";
 import { TopProgressBar } from "@/components/TopProgressBar";
 import { AnimatedNumber } from "@/components/AnimatedNumber";
+import { TaskLink } from "@/components/TaskLink";
 import { cn } from "@/lib/utils";
 
 interface PageRow {
@@ -338,7 +339,15 @@ export default function CrawlPage() {
                     耗时 <span className="font-semibold tabular-nums text-foreground">{stats.elapsed}s</span>
                   </span>
                 )}
-                <div className="ml-auto flex gap-2">
+                <div className="ml-auto flex items-center gap-2">
+                  {taskId && (
+                    <TaskLink
+                      id={taskId}
+                      className="text-xs font-medium text-brand underline-offset-2 hover:underline"
+                    >
+                      任务详情
+                    </TaskLink>
+                  )}
                   {running && (
                     <Button variant="outline" size="sm" onClick={handleStop}>
                       <Square className="h-3.5 w-3.5" /> 停止

@@ -54,6 +54,8 @@ export interface AgentSnapshot {
   report: string;
   finishReason: string;
   error: string;
+  /** 非致命提示（如事件回放过期、仅恢复报告快照） */
+  notice: string;
 }
 
 const INITIAL: AgentSnapshot = {
@@ -72,6 +74,7 @@ const INITIAL: AgentSnapshot = {
   report: "",
   finishReason: "",
   error: "",
+  notice: "",
 };
 
 // 时间线上限：防止超长任务撑爆内存（后端事件有 seq，这里只做展示裁剪）
@@ -205,22 +208,55 @@ export function useAgentRun() {
     setSnapshot(INITIAL);
   }, []);
 
-  /** 历史回放：拉取一次运行的完整事件并静默灌入（报告/发现/时间线全部复原） */
+  /** 历史回放：分页拉取一次运行的完整事件并静默灌入（报告/发现/时间线全部复原）。
+   *  事件过期（>24h）时后端回退已保存的报告与摘要快照，不会停在"运行中"。 */
   const loadReplay = useCallback(
     async (runId: string) => {
       cleanupRef.current?.();
       setSnapshot({ ...INITIAL, status: "starting", replaying: true });
       try {
-        const replay = await api.getAgentEvents(runId);
-        for (const e of replay.events) {
+        const collected: AgentEvent[] = [];
+        let replay = await api.getAgentEvents(runId, 0, 500);
+        collected.push(...replay.events);
+        let lastSeq = replay.events.at(-1)?.seq ?? 0;
+        let hasMore = replay.has_more ?? false;
+        for (let page = 0; hasMore && page < 50; page += 1) {
+          const nextAfter = replay.next_after ?? lastSeq;
+          if (nextAfter <= lastSeq && replay.events.length === 0) break;
+          replay = await api.getAgentEvents(runId, nextAfter, 500);
+          collected.push(...replay.events);
+          const nextSeq = replay.events.at(-1)?.seq ?? nextAfter;
+          if (nextSeq <= lastSeq && replay.events.length === 0) break;
+          lastSeq = nextSeq;
+          hasMore = replay.has_more ?? false;
+        }
+        for (const e of collected) {
           applyEvent(e, { silent: true });
         }
-        setSnapshot((prev) => ({
-          ...prev,
-          runId,
-          status: replay.finished ? agentTerminalStatus(prev.status, prev.status === "error") : "running",
-          replaying: true,
-        }));
+        const snapshot = replay.snapshot;
+        const expired = Boolean(replay.events_expired);
+        setSnapshot((prev) => {
+          const next: AgentSnapshot = {
+            ...prev,
+            runId,
+            replaying: true,
+            notice: replay.message || (replay.incomplete ? "部分早期事件已被缓冲裁剪，报告与结果仍完整" : ""),
+          };
+          if (expired && snapshot) {
+            next.report = snapshot.report || prev.report;
+            if (Array.isArray(snapshot.findings) && snapshot.findings.length > 0) {
+              next.findings = snapshot.findings;
+            }
+            if (snapshot.error && !next.error) next.error = snapshot.error;
+            if (snapshot.usage) next.usage = snapshot.usage;
+            next.status = agentTerminalStatus(snapshot.status || replay.status || "finished", Boolean(snapshot.error));
+          } else {
+            next.status = replay.finished
+              ? agentTerminalStatus(replay.status || prev.status, prev.status === "error")
+              : "running";
+          }
+          return next;
+        });
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         setSnapshot((prev) => ({ ...prev, status: "error", error: message }));

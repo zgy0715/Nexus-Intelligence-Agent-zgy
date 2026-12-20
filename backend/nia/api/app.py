@@ -21,6 +21,7 @@ from nia.api.query import router as query_router
 from nia.api.schedules import router as schedules_router
 from nia.api.schedules import scheduler_loop
 from nia.api.settings import router as settings_router
+from nia.api.tasks import router as tasks_router
 from nia.utils.config import Config
 
 logging.basicConfig(
@@ -131,6 +132,7 @@ app.include_router(data_router)
 app.include_router(monitor_router)
 app.include_router(schedules_router)
 app.include_router(settings_router)
+app.include_router(tasks_router)
 
 
 @app.get("/api/health")

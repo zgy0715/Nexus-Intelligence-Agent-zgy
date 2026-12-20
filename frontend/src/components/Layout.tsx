@@ -16,6 +16,7 @@ import {
   Sparkles,
   CalendarClock,
   Home,
+  ListChecks,
 } from "lucide-react";
 import { CommandPalette } from "./CommandPalette";
 import { ModelChip } from "./ModelChip";
@@ -31,6 +32,7 @@ const PAGE_TITLES: Record<string, string> = {
   "/schedules": "定时采集",
   "/qa": "语义问答",
   "/data": "数据浏览",
+  "/tasks": "任务中心",
   "/monitor": "任务监控",
   "/settings": "系统设置",
 };
@@ -49,6 +51,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/schedules", icon: CalendarClock, label: "定时采集" },
   { to: "/qa", icon: MessageSquare, label: "语义问答" },
   { to: "/data", icon: Database, label: "数据浏览" },
+  { to: "/tasks", icon: ListChecks, label: "任务中心" },
   { to: "/monitor", icon: Activity, label: "任务监控" },
   { to: "/settings", icon: Settings, label: "系统设置" },
 ];
@@ -86,8 +89,9 @@ function ThemeSwitcher() {
 export default function Layout() {
   const location = useLocation();
 
-  // 路由级标签页标题；旧 store 字段仅剩兼容持久化的用途，不再使用
-  usePageTitle(PAGE_TITLES[location.pathname]);
+  // 路由级标签页标题；任务详情页归入"任务详情"
+  const title = location.pathname.startsWith("/tasks/") ? "任务详情" : PAGE_TITLES[location.pathname];
+  usePageTitle(title);
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background">

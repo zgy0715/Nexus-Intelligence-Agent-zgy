@@ -180,11 +180,88 @@ export interface AgentRunSummary {
   finding_count?: number;
 }
 
-/** 历史回放端点（GET /api/agent/{run_id}/events）的响应 */
+/** 历史回放端点（GET /api/agent/{run_id}/events 或 /api/tasks/{id}/events）的响应 */
 export interface AgentEventReplay {
   run_id: string;
   finished: boolean;
   events: AgentEvent[];
+  status?: string | null;
+  next_after?: number;
+  has_more?: boolean;
+  events_available?: boolean;
+  events_expired?: boolean;
+  incomplete?: boolean;
+  message?: string;
+  snapshot?: {
+    status?: string;
+    goal?: string;
+    report?: string;
+    findings?: AgentFinding[];
+    error?: string;
+    pages_used?: number;
+    steps_used?: number;
+    finding_count?: number;
+    usage?: AgentUsage;
+  } | null;
+}
+
+// ── 统一任务中心（Agent / 批量 / 单页） ──────────────────────────────
+
+export type UnifiedTaskKind = 'agent' | 'batch' | 'single';
+export type UnifiedTaskStatus =
+  | 'running'
+  | 'queued'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted';
+
+export interface UnifiedTaskSummary {
+  id: string;
+  kind: UnifiedTaskKind;
+  status: UnifiedTaskStatus;
+  raw_status: string;
+  title: string;
+  created_at?: string | null;
+  finished_at?: string | null;
+  config: Record<string, unknown>;
+  summary: Record<string, unknown>;
+  message?: string;
+  error?: string;
+  events: { streaming: boolean; retention_hours: number };
+  can_cancel: boolean;
+  can_retry: boolean;
+  retry_of?: string | null;
+}
+
+export interface UnifiedTaskDetail extends UnifiedTaskSummary {
+  report: string;
+  findings: AgentFinding[];
+  extracted_data?: Record<string, unknown>;
+}
+
+export interface TaskEvent {
+  seq: number;
+  /** Agent 事件类型（start/thought/...）或批量/单页事件名 */
+  type?: string;
+  event?: string;
+  [key: string]: unknown;
+}
+
+export interface TaskEventsResponse {
+  task_id: string;
+  kind: UnifiedTaskKind;
+  status: string;
+  finished: boolean;
+  events: TaskEvent[];
+  next_after: number;
+  has_more: boolean;
+  events_available: boolean;
+  events_expired: boolean;
+  incomplete: boolean;
+  message: string;
+  snapshot?: Record<string, unknown> | null;
 }
 
 // ── 批量 / 整站爬取 ───────────────────────────────────────────────

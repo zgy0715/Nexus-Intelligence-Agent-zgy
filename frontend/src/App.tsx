@@ -13,6 +13,8 @@ const QueryPage = lazy(() => import("./pages/QueryPage"));
 const DataPage = lazy(() => import("./pages/DataPage"));
 const MonitorPage = lazy(() => import("./pages/MonitorPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+const TasksPage = lazy(() => import("./pages/TasksPage"));
+const TaskDetailPage = lazy(() => import("./pages/TaskDetailPage"));
 const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
 
 function PageFallback() {
@@ -55,6 +57,22 @@ export default function App() {
             element={
               <Suspense fallback={<PageFallback />}>
                 <CrawlPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/tasks"
+            element={
+              <Suspense fallback={<PageFallback />}>
+                <TasksPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/tasks/:taskId"
+            element={
+              <Suspense fallback={<PageFallback />}>
+                <TaskDetailPage />
               </Suspense>
             }
           />

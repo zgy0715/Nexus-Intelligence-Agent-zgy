@@ -18,6 +18,11 @@ import type {
   CrawlGraph,
   CostReport,
   SiteChange,
+  UnifiedTaskSummary,
+  UnifiedTaskDetail,
+  UnifiedTaskKind,
+  UnifiedTaskStatus,
+  TaskEventsResponse,
 } from '@/types';
 import { apiErrorMessage, SSE_RECONNECTING_MESSAGE } from './errors';
 
@@ -128,8 +133,9 @@ export const api = {
     onEvent: (e: AgentEvent) => void,
     onDone: () => void,
     onError: (err: string) => void,
+    afterSeq = 0,
   ) {
-    return subscribeSSE<AgentEvent>(`/agent/${runId}/stream`, onEvent, onDone, onError);
+    return subscribeSSE<AgentEvent>(`/agent/${runId}/stream${afterSeq > 0 ? `?after=${afterSeq}` : ''}`, onEvent, onDone, onError);
   },
 
   cancelAgent(runId: string) {
@@ -140,9 +146,9 @@ export const api = {
     return request<{ runs: AgentRunSummary[] }>(`/agent?limit=${limit}`);
   },
 
-  /** 历史回放：读取某次运行的完整事件列表（内存优先，回退 Redis Stream） */
-  getAgentEvents(runId: string, after = 0) {
-    return request<AgentEventReplay>(`/agent/${runId}/events?after=${after}`);
+  /** 历史回放：读取某次运行的完整事件列表（内存优先，回退 Redis Stream / 保存的报告快照） */
+  getAgentEvents(runId: string, after = 0, limit = 500) {
+    return request<AgentEventReplay>(`/agent/${runId}/events?after=${after}&limit=${limit}`);
   },
 
   // ── 爬取 ────────────────────────────────────────────────────────
@@ -159,8 +165,9 @@ export const api = {
     onEvent: (e: BatchEvent) => void,
     onDone: () => void,
     onError: (err: string) => void,
+    afterSeq = 0,
   ) {
-    return subscribeSSE<BatchEvent>(`/crawl/batch/${taskId}/stream`, onEvent, onDone, onError);
+    return subscribeSSE<BatchEvent>(`/crawl/batch/${taskId}/stream${afterSeq > 0 ? `?after=${afterSeq}` : ''}`, onEvent, onDone, onError);
   },
 
   cancelBatch(taskId: string) {
@@ -271,6 +278,35 @@ export const api = {
   /** 知识库总览统计（数据浏览页顶部卡片） */
   getDataStats() {
     return request<{ total: number; domains: number; chars: number; latest: string | null }>('/data/stats');
+  },
+
+  // ── 任务中心（统一 Agent / 批量 / 单页任务） ──────────────────────
+
+  listTasks(params: { limit?: number; offset?: number; kind?: UnifiedTaskKind; status?: UnifiedTaskStatus } = {}) {
+    const q = new URLSearchParams();
+    if (params.limit != null) q.set('limit', String(params.limit));
+    if (params.offset != null) q.set('offset', String(params.offset));
+    if (params.kind) q.set('kind', params.kind);
+    if (params.status) q.set('status', params.status);
+    const qs = q.toString();
+    return request<{ tasks: UnifiedTaskSummary[]; has_more: boolean; offset: number; limit: number }>(
+      `/tasks${qs ? `?${qs}` : ''}`,
+    );
+  },
+
+  getTask(taskId: string) {
+    return request<UnifiedTaskDetail>(`/tasks/${encodeURIComponent(taskId)}`);
+  },
+
+  getTaskEvents(taskId: string, after = 0, limit = 100) {
+    return request<TaskEventsResponse>(`/tasks/${encodeURIComponent(taskId)}/events?after=${after}&limit=${limit}`);
+  },
+
+  retryTask(taskId: string) {
+    return request<{ task_id: string; kind: UnifiedTaskKind; status: string; retry_of: string }>(
+      `/tasks/${encodeURIComponent(taskId)}/retry`,
+      { method: 'POST' },
+    );
   },
 
   // ── 监控 ────────────────────────────────────────────────────────
