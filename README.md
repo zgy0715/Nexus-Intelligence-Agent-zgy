@@ -24,7 +24,9 @@
 
 NIA 是一个**运行在你自己电脑上**的智能爬虫 + 情报问答系统。给它一个目标和几个种子 URL，Agent 会自主规划爬哪些页、跟随哪些链接、何时停止；抓到的每一页**实时入库并建立检索索引**，随后就能用自然语言对采集内容做**流式问答（带来源引用）**。
 
-与商业爬取 SaaS 的区别：**数据全部本地、逻辑全部开源可改、辅助智能零 API 成本**。它不追求在反爬对抗上超越商业产品，而是提供它们给不了的「私有化 + 采集即知识库」闭环。
+与商业爬取 SaaS 的区别：**正文在本地存储、逻辑开源可改、本地辅助模型无 API 成本**。它不追求在反爬对抗上超越商业产品，而是提供它们给不了的「私有化 + 采集即知识库」闭环。
+
+使用 DeepSeek / OpenAI / Qwen 等云端模型时，任务、问题和相关网页正文会发送给所选模型服务商；本地存储不代表推理数据不出本机。
 
 ## 核心特性
 
@@ -69,14 +71,14 @@ FastAPI (单进程)
 ## 快速开始
 
 ```bash
-# 0) 前置：Node 18+ / Python 3.11+ / Redis 5+ / MySQL 8（Redis 3.x 可用但事件回放降级）
+# 0) 前置：Node 24.15+（建议 nvm use）/ Python 3.11+ / Redis 5+ / MySQL 8（Redis 3.x 可用但事件回放降级）
 #    可选：Ollama + qwen3:8b（辅助模型；不装则自动回退主模型）
 
 # 1) 后端依赖
 cd backend && pip install -r requirements.txt
 
 # 2) 前端依赖
-cd ../frontend && npm install
+cd ../frontend && npm ci
 
 # 3) 配置（模板在 backend/.env.example，注意不在根目录）
 cd ../backend && copy .env.example .env
@@ -157,13 +159,15 @@ JS 渲染（抓重 JS 站点时勾选）：`python -m playwright install chromiu
 后端自带离线单元测试（不依赖 MySQL / Redis / DeepSeek / 外网 DNS）：
 
 ```bash
-cd backend && python -m pytest        # 74 项：SSRF 五层防御 / 上下文压缩 / Agent 主循环集成 / 状态去重 / BM25 / JSON 宽松解析 / 工具 schema
+cd backend && python -m pytest        # 98 项：采集管线 / API 错误与事件续传 / SSRF 五层防御 / 上下文压缩 / Agent 主循环集成 / 状态去重 / BM25 / JSON 宽松解析 / 工具 schema
 python verify.py                      # 端到端自检（依赖 + RAG 冒烟 + 基础设施连通性）
 python scripts/e2e_check.py           # 29 项全模块在线检验（需服务在跑 + API Key：Agent 实跑/问答/导出/定时/取消/图谱/成本）
 ```
 
-前端：`npm run check`（tsc）· `npm run lint` · `npm run build`。
-CI（`.github/workflows/ci.yml`）自动跑：后端 pytest + 前端 tsc/eslint/build，全绿才算通过。
+前端：`npm test`（25 项离线回归，涵盖问答异常/停止、任务状态和错误提示）· `npm run check`（tsc）· `npm run lint` · `npm run build`。
+CI（`.github/workflows/ci.yml`）自动跑：后端 pytest + 前端测试/tsc/eslint/build，全绿才算通过。
+
+产品体验审查、本次修复和下一阶段的建议见 [产品审查报告](docs/product-review.md)。
 
 ## Roadmap
 
